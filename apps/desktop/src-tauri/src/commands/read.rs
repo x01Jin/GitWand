@@ -995,6 +995,8 @@ pub(crate) async fn git_log(
             "--exclude={}/*",
             crate::git::snapshot::SNAPSHOT_REF_PREFIX
         ));
+        // T3 Code checkpoints are snapshot refs, not user history.
+        args.push("--exclude=refs/t3/*".to_string());
         args.push("--all".to_string());
     }
     if let Some(ref author_filter) = author {
@@ -1125,6 +1127,8 @@ pub(crate) async fn git_rev_count(
             "--exclude={}/*",
             crate::git::snapshot::SNAPSHOT_REF_PREFIX
         ));
+        // T3 Code checkpoints are snapshot refs, not user history.
+        args.push("--exclude=refs/t3/*".to_string());
         args.push("--all".to_string());
     } else if let Some(ref b) = branch {
         if !b.is_empty() {
@@ -1217,7 +1221,7 @@ fn refs_fingerprint(cwd: &str) -> Result<String, String> {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     for line in String::from_utf8_lossy(&refs.stdout).lines() {
         let refname = line.split_once(' ').map_or(line, |(_, r)| r);
-        if !refname.starts_with(&snapshots) {
+        if !refname.starts_with(&snapshots) && !refname.starts_with("refs/t3/") {
             line.hash(&mut hasher);
         }
     }
@@ -4432,6 +4436,51 @@ mod pathspec_tests {
         assert!(
             !entries.iter().any(|e| e.hash_full == snap.commit),
             "snapshot commit leaked into git log --all"
+        );
+        assert_eq!(entries.len(), 1, "only the real commit should be listed");
+    }
+
+    #[test]
+    fn git_log_all_excludes_t3_checkpoint_refs() {
+        let repo = TempRepo::new();
+        repo.write("a.txt", "v1");
+        repo.commit_all("c1");
+
+        let tree = String::from_utf8(repo.git(&["rev-parse", "HEAD^{tree}"]).stdout).unwrap();
+        let parent = String::from_utf8(repo.git(&["rev-parse", "HEAD"]).stdout).unwrap();
+        let checkpoint = String::from_utf8(
+            repo.git(&[
+                "commit-tree",
+                tree.trim(),
+                "-p",
+                parent.trim(),
+                "-m",
+                "t3 checkpoint ref=refs/t3/orchestration-v2/checkpoints/test/ordinal/0",
+            ])
+            .stdout,
+        )
+        .unwrap();
+        repo.git(&[
+            "update-ref",
+            "refs/t3/orchestration-v2/checkpoints/test/ordinal/0",
+            checkpoint.trim(),
+        ]);
+
+        let entries = tauri::async_runtime::block_on(git_log(
+            repo.cwd(),
+            None,
+            Some(true), // --all
+            None,
+            None,
+            None,
+            None,
+            None,
+        ))
+        .expect("git_log(all) failed");
+
+        assert!(
+            !entries.iter().any(|e| e.hash_full == checkpoint.trim()),
+            "T3 checkpoint commit leaked into git log --all"
         );
         assert_eq!(entries.len(), 1, "only the real commit should be listed");
     }

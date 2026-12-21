@@ -4301,6 +4301,7 @@ pub(crate) async fn git_shortlog(cwd: String) -> Result<Vec<ShortlogEntry>, Stri
             "shortlog",
             "-sne",
             "--exclude=refs/gitwand/snapshots/*",
+            "--exclude=refs/t3/*",
             "--all",
         ])
         .current_dir(&cwd)
@@ -4334,6 +4335,7 @@ pub(crate) async fn git_author_line_stats(cwd: String) -> Result<Vec<AuthorLineS
             // Same exclusion as the shortlog above: a snapshot commit's tree
             // would otherwise register as churn against its author.
             "--exclude=refs/gitwand/snapshots/*",
+            "--exclude=refs/t3/*",
             "--all",
             "--no-merges",
             "--numstat",

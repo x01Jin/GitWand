@@ -5055,8 +5055,8 @@ async function handleRequest(req, res) {
         const resolvedCwd = resolve(cwd);
         const format = "%h%x1f%H%x1f%an%x1f%ae%x1f%aI%x1f%s%x1f%b%x1f%P%x1f%D%x1e";
         const args = ["log"];
-        // `--exclude` before `--all`: keep v3.8 snapshot refs out of history.
-        if (all) args.push("--exclude=refs/gitwand/snapshots/*", "--all");
+        // `--exclude` before `--all`: keep snapshot and T3 checkpoint refs out of history.
+        if (all) args.push("--exclude=refs/gitwand/snapshots/*", "--exclude=refs/t3/*", "--all");
         if (author) args.push(`--author=${author}`);
         if (since) args.push(`--since=${since}`);
         if (offset > 0) args.push(`--skip=${offset}`);
@@ -5115,8 +5115,8 @@ async function handleRequest(req, res) {
       try {
         const resolvedCwd = resolve(cwd);
         const args = ["rev-list", "--count"];
-        // `--exclude` before `--all`: keep v3.8 snapshot refs out of history.
-        if (all) args.push("--exclude=refs/gitwand/snapshots/*", "--all");
+        // `--exclude` before `--all`: keep snapshot and T3 checkpoint refs out of history.
+        if (all) args.push("--exclude=refs/gitwand/snapshots/*", "--exclude=refs/t3/*", "--all");
         else args.push(branch || "HEAD");
         // Discrete args — `--` then the pathspec, never interpolated.
         if (pathspec) args.push("--", pathspec);
@@ -5147,7 +5147,11 @@ async function handleRequest(req, res) {
         const big = { cwd: resolvedCwd, encoding: "utf-8", maxBuffer: 256 * 1024 * 1024 };
         const refs = execFileSync(GIT, ["for-each-ref", "--format=%(objectname) %(refname) %(symref)"], big)
           .split("\n")
-          .filter((line) => line && !line.split(" ").slice(1).join(" ").startsWith("refs/gitwand/snapshots/"));
+          .filter((line) => {
+            if (!line) return false;
+            const refname = line.split(" ").slice(1).join(" ");
+            return !refname.startsWith("refs/gitwand/snapshots/") && !refname.startsWith("refs/t3/");
+          });
         const worktrees = execFileSync(GIT, ["worktree", "list", "--porcelain"], big);
         let stashes = "";
         try {
@@ -11250,7 +11254,7 @@ async function handleRequest(req, res) {
     if (url.pathname === "/api/git-shortlog" && req.method === "GET") {
       const cwd = url.searchParams.get("cwd");
       if (!cwd) return jsonResponse(req, res, { error: "Missing cwd" }, 400);
-      const r = spawnSync(GIT, ["shortlog", "-sne", "--exclude=refs/gitwand/snapshots/*", "--all"], {
+      const r = spawnSync(GIT, ["shortlog", "-sne", "--exclude=refs/gitwand/snapshots/*", "--exclude=refs/t3/*", "--all"], {
         cwd: resolve(cwd),
         encoding: "utf-8",
       });
@@ -11284,7 +11288,7 @@ async function handleRequest(req, res) {
       if (!cwd) return jsonResponse(req, res, { error: "Missing cwd" }, 400);
       const r = spawnSync(
         GIT,
-        ["log", "--exclude=refs/gitwand/snapshots/*", "--all", "--no-merges", "--numstat", "--pretty=format:%x00%ae"],
+        ["log", "--exclude=refs/gitwand/snapshots/*", "--exclude=refs/t3/*", "--all", "--no-merges", "--numstat", "--pretty=format:%x00%ae"],
         { cwd: resolve(cwd), encoding: "utf-8", maxBuffer: 256 * 1024 * 1024 },
       );
       if (r.status !== 0) {
