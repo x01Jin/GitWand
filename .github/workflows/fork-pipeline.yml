@@ -126,7 +126,9 @@ jobs:
           $conf = Get-Content apps/desktop/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json
           $base = [version]$conf.version
           $version = "{0}.{1}.{2}-fork.${{ github.run_number }}.${{ github.run_attempt }}" -f $base.Major, $base.Minor, ($base.Build + 1)
+          $upstream = "{0}.{1}.{2}" -f $base.Major, $base.Minor, $base.Build
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "upstream=$upstream" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
       - name: Patch build metadata
         shell: pwsh
@@ -176,7 +178,7 @@ jobs:
           releaseBody: |
             Fork build from `${{ github.repository }}` `custom` at `${{ github.sha }}`.
 
-            Upstream base: `${{ github.ref_name }}`.
+            Upstream base: `${{ steps.version.outputs.upstream }}`.
           releaseDraft: false
           prerelease: false
           args: --features telemetry --bundles nsis
