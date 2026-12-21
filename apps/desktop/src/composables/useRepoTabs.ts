@@ -31,21 +31,21 @@ interface PersistedTabs {
   activePath: string | null;
 }
 
-/** Extract display name from a path. */
+/** Extract the final path segment on both POSIX and Windows paths. */
 function nameFromPath(path: string): string {
-  const trimmed = path.replace(/\/+$/, "");
-  return trimmed.split("/").pop() ?? path;
+  const trimmed = path.replace(/[\\/]+$/, "");
+  const parts = trimmed.split(/[\\/]/).filter(Boolean);
+  return parts.pop() ?? path;
 }
 
 /**
  * Top-level tabs represent *projects* (main worktrees). AI-task scratch
  * worktrees are reached from the per-project worktree submenu, not as their
- * own top-level chips — so drop any `gitwand-scratch-*` path that an older
+ * own top-level chips - so drop any `gitwand-scratch-*` path that an older
  * build persisted as a flat tab.
  */
 function isScratchPath(path: string): boolean {
-  const base = path.replace(/\/+$/, "").split("/").pop() ?? "";
-  return base.startsWith("gitwand-scratch-");
+  return nameFromPath(path).startsWith("gitwand-scratch-");
 }
 
 /** Persist open tab paths + which one is active to localStorage. */
@@ -159,7 +159,7 @@ export function useRepoTabs() {
    * Returns the tab.
    */
   function openTab(path: string): RepoTab {
-    const normalized = path.replace(/\/+$/, "") || path;
+    const normalized = path.replace(/[\\/]+$/, "") || path;
 
     // Already open? Just switch.
     const existing = tabs.value.find((t) => t.path === normalized);
@@ -240,7 +240,7 @@ export function useRepoTabs() {
    * exists.
    */
   function forgetCheckout(path: string) {
-    const normalized = path.replace(/\/+$/, "") || path;
+    const normalized = path.replace(/[\\/]+$/, "") || path;
     const selected = Object.entries(worktreeSelections.value).filter(([, p]) => p === normalized);
     if (selected.length > 0) {
       const next = { ...worktreeSelections.value };

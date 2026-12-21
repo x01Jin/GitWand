@@ -21,7 +21,11 @@ function load(): FolderEntry[] {
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
-    return parsed;
+    return parsed
+      .filter((entry): entry is FolderEntry =>
+        !!entry && typeof entry === "object" && typeof (entry as FolderEntry).path === "string",
+      )
+      .map((entry) => ({ ...entry, name: nameFromPath(entry.path) }));
   } catch {
     return [];
   }
@@ -36,10 +40,11 @@ function save(entries: FolderEntry[]) {
   }
 }
 
-/** Extract display name from a path. */
+/** Extract the final path segment on both POSIX and Windows paths. */
 function nameFromPath(path: string): string {
-  const trimmed = path.replace(/\/+$/, "");
-  return trimmed.split("/").pop() ?? path;
+  const trimmed = path.replace(/[\\/]+$/, "");
+  const parts = trimmed.split(/[\\/]/).filter(Boolean);
+  return parts.pop() ?? path;
 }
 
 const history = ref<FolderEntry[]>(load());
@@ -54,11 +59,12 @@ export function useFolderHistory() {
    * Moves it to the top if already present, otherwise adds it.
    */
   function addToHistory(path: string) {
-    const normalized = path.replace(/\/+$/, "") || path;
+    const normalized = path.replace(/[\\/]+$/, "") || path;
     const existing = history.value.find((e) => e.path === normalized);
 
     if (existing) {
       existing.lastUsed = new Date().toISOString();
+      existing.name = nameFromPath(normalized);
     } else {
       history.value.unshift({
         path: normalized,

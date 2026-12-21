@@ -53,6 +53,25 @@ describe("useRepoTabs.selectWorktree", () => {
   });
 });
 
+describe("useRepoTabs tab names", () => {
+  beforeEach(() => {
+    const { tabs, closeTab } = useRepoTabs();
+    for (const t of [...tabs.value]) closeTab(t.id);
+  });
+
+  it("uses the final segment for Windows paths", () => {
+    const { openTab, tabs } = useRepoTabs();
+    const tab = openTab("C:\\Users\\Alexander\\Documents\\dev\\Star-Memory");
+    expect(tab.name).toBe("Star-Memory");
+    expect(tabs.value[0]?.name).toBe("Star-Memory");
+  });
+
+  it("still uses the final segment for POSIX paths", () => {
+    const { openTab } = useRepoTabs();
+    expect(openTab("/repos/myrepo").name).toBe("myrepo");
+  });
+});
+
 describe("useRepoTabs.forgetCheckout", () => {
   beforeEach(() => {
     const { tabs, closeTab } = useRepoTabs();
