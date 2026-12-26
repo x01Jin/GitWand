@@ -169,7 +169,25 @@ const BUDGETS = {
   // main keeps its en strings (en.ts is the main-chunk locale), the
   // `supportPrompt` setting default and App.vue's flag and dynamic import;
   // measured at 1,041,527 bytes (+1,202).
-  main_max_kb: 1017,
+  // 3.15.3: 1,018 KB — line endings written back in patches (patchBuilder)
+  // and the ignored-files warning's en string; measured at 1,041,978 bytes
+  // (+451).
+  // 3.15.5: 1,019 KB — the branch cleanup after a merge (deleteMergedBranch).
+  // Then 1,021 KB — the check before a submodule is opened (useSubmoduleTabs,
+  // its three en strings), needed before the first tab is restored; measured
+  // at 1,045,271 bytes.
+  // Then 1,022 KB — what to run for a worktree that is out of sight (two en
+  // strings, chosen by its state); measured at 1,046,108 bytes.
+  // Then 1,024 KB — a conflicted file is saved and staged only once it is
+  // settled (useGitWand, useConflictSave, conflictSettled, three en strings;
+  // the rebase loop is lazy); measured at 1,048,512 bytes.
+  // Then 1,025 KB — a link or a submodule in conflict is a side to choose
+  // (useGitWand, four en strings); measured at 1,049,730 bytes.
+  // 3.15.6: 1,026 KB — the question before worktrees are forgotten (three en
+  // strings); measured at 1,050,132 bytes.
+  // And what stops a custom automation (one en string, one command); all
+  // measured at 1,050,813 bytes.
+  main_max_kb: 1026,
 
   // Largest chunk other than main — usually a panel or vendor chunk.
   // If > 500 KB, time to investigate (typically means a vendor lib leaked

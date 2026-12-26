@@ -87,6 +87,7 @@ export const DOMAINS = {
       "composables/useSnapshots.ts",
       "composables/useStack*.ts",
       "composables/useStashMessage.ts",
+      "composables/useSubmoduleTabs.ts",
       "composables/useSyncAction.ts",
       "composables/useTimeMachine.ts",
       "composables/useTrackedIgnored.ts",
@@ -97,6 +98,7 @@ export const DOMAINS = {
       "composables/useWorkspaceScope.ts",
       "utils/branchSort.ts",
       "utils/branchSwitchDecision.ts",
+      "utils/cloneName.ts",
       "utils/commitSignature.ts",
       // Detects a merge or rebase in progress for the status view.
       "utils/conflictOperation.ts",
@@ -154,6 +156,7 @@ export const DOMAINS = {
       "git_stash_list",
       "git_stash_pop",
       "git_stash_show",
+      "git_check_embedded_repo",
       "git_submodule_add",
       "git_submodule_branches",
       "git_submodule_check_updates",
@@ -316,6 +319,7 @@ export const DOMAINS = {
       // are picked.
       "utils/patchBuilder.ts",
       "utils/revealLabel.ts",
+      "utils/revision.ts",
       "utils/unifiedDiff.ts",
       "utils/wordDiff.ts",
     ],
@@ -370,8 +374,10 @@ export const DOMAINS = {
       // The AI queue of the merge editor's hunks.
       "composables/useAiHunkQueue.ts",
       "composables/useApplyFromPreview.ts",
+      "composables/rebaseAutoResolve.ts",
       "composables/useConflictEditorSelection.ts",
       "composables/useConflictHistory.ts",
+      "composables/useConflictSave.ts",
       // Custom automations fire on a conflicted file; edited in Settings.
       "composables/useCustomAutomations.ts",
       "composables/useGitWand.ts",
@@ -388,7 +394,11 @@ export const DOMAINS = {
       "utils/diffHighlight.ts",
       "utils/hunkExplanation.ts",
       "utils/llmFallbackRc.ts",
+      // Whether a conflicted file is settled by a decision.
+      "utils/conflictSettled.ts",
       "utils/operationKinds.ts",
+      // Stages only the resolutions that reached the disk.
+      "utils/stageSaved.ts",
       // The "report bad resolution" issue body: its content is the resolution.
       "utils/resolutionReport.ts",
       "workers/coreEngine.worker.ts",
@@ -400,6 +410,7 @@ export const DOMAINS = {
       "git_conflict_check",
       "git_merge",
       "git_operation_action",
+      "leftover_conflict_markers",
       "reconstruct_conflict",
       "resolve_tree_conflict",
       // Runs a custom automation's shell step.
@@ -412,7 +423,7 @@ export const DOMAINS = {
     ],
     tests: {
       unit: "MergeEditor-*, MergePreviewPanel-*, useGitWand-* (bulk, races, reset, base recovery), useMergePreview-*, useApplyFromPreview, useAiHunkQueue, useConflictHistory, coreEngine, llm-fallback-integration, mergeEditor-cwd-wiring; real-repo mergeAbort.git and operationAction.git. The engine itself is tested in packages/core.",
-      parity: "preview-merge, preview-rebase, preview-cherry-pick, apply-from-preview, auto-merge-refusal, git-operation-action.",
+      parity: "preview-merge, preview-rebase, preview-cherry-pick, apply-from-preview, auto-merge-refusal, git-operation-action, leftover-conflict-markers.",
       devWeb: "Conflicts on a real repository, merge preview and apply, the merge editor, resolution with the engine in its Web Worker.",
       devWebCannot: "AI hunk resolution and explanations: the dev-server spawns the provider with spawnSync, so a batch runs serialized and blocks every other request (measured 10.1 s); git_conflict_check and shell_exec (a custom automation's shell step) have no route.",
       packagedOnly: "The AI hunk queue's responsiveness while a real batch runs (Real-machine checklist, issue #196).",
@@ -568,6 +579,8 @@ export const DOMAINS = {
       // The base line of a creation form, shared by the worktree manager and the
       // workspace's new-task dialog.
       "utils/worktreeBaseLine.ts",
+      // The question about a folder the repository's settings chose (lazy).
+      "utils/worktreeDirConsent.ts",
       "utils/worktreeParser.ts",
     ],
     rustModules: [
@@ -589,7 +602,7 @@ export const DOMAINS = {
     ],
     tests: {
       unit: "useWorktreeCreation, useWorktreeRemoval, useWorktreeMergeBack, useWorktreeHookTrust, worktreeBase, worktreeParser, useScratchWorktree, useAiTasks, worktreeCreation-wiring, worktreeHookTrust-wiring.",
-      parity: "worktree-guard, worktree-merge-back-check, worktree-resolve-base; the service is also checked by worktreeService, worktreeHooksTrust and worktreeProcesses .devserver.test.ts.",
+      parity: "worktree-guard, worktree-prune, worktree-merge-back-check, worktree-resolve-base; the service is also checked by worktreeService, worktreeHooksTrust and worktreeProcesses .devserver.test.ts.",
       devWeb: "Creation, hook trust, merge-back, removal with teardown and restore as worktree on real repositories (QA 2026-11-07).",
       devWebCannot: "scratch_worktree_discard and scratch_worktree_merge_back have no route; process teardown is the dev-server's, not the Job Object / process-group code of Rust.",
       packagedOnly: "Windows: hook commands through cmd /D /C, %VAR% expansion, Job Object teardown (Real-machine checklist).",

@@ -199,6 +199,7 @@ pub(crate) fn push_hunk_line(
     hunk: &mut DiffHunk,
     kind: HunkLineKind,
     line: &str,
+    cr: bool,
     old_line_no: &mut i32,
     new_line_no: &mut i32,
 ) {
@@ -211,6 +212,8 @@ pub(crate) fn push_hunk_line(
                 content,
                 old_line_no: None,
                 new_line_no: Some(*new_line_no),
+                cr,
+                no_newline: false,
             });
             *new_line_no += 1;
         }
@@ -220,6 +223,8 @@ pub(crate) fn push_hunk_line(
                 content,
                 old_line_no: Some(*old_line_no),
                 new_line_no: None,
+                cr,
+                no_newline: false,
             });
             *old_line_no += 1;
         }
@@ -229,6 +234,8 @@ pub(crate) fn push_hunk_line(
                 content,
                 old_line_no: Some(*old_line_no),
                 new_line_no: Some(*new_line_no),
+                cr,
+                no_newline: false,
             });
             *old_line_no += 1;
             *new_line_no += 1;
@@ -244,12 +251,24 @@ pub(crate) fn parse_diff_hunks(stdout: &str) -> (Vec<DiffHunk>, Option<String>) 
     let mut new_line_no = 0i32;
     let mut detected_status: Option<String> = None;
 
-    for line in stdout.lines() {
+    // `split_terminator`, not `lines()`: the same lines, but the `\r` of a CRLF
+    // file is noted before it is dropped.
+    for raw in stdout.split_terminator('\n') {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        let cr = line.len() != raw.len();
         // Inside a hunk body, classify by first character only: content may
         // start with `--`/`++` (see `HunkBody`).
         if let Some(ref mut hunk) = current_hunk {
             if let Some(kind) = body.classify(line) {
-                push_hunk_line(hunk, kind, line, &mut old_line_no, &mut new_line_no);
+                push_hunk_line(hunk, kind, line, cr, &mut old_line_no, &mut new_line_no);
+                continue;
+            }
+            // `\ No newline at end of file` (translated by some gits: only the
+            // first character is fixed) is about the line before it.
+            if line.starts_with('\\') {
+                if let Some(last) = hunk.lines.last_mut() {
+                    last.no_newline = true;
+                }
                 continue;
             }
         }
@@ -451,6 +470,23 @@ pub(crate) fn parse_numstat_z(s: &str) -> HashMap<String, (u32, u32, bool)> {
         }
     }
     result
+}
+
+/// Refuses a revision git would read as an option (`--output=<file>`): a clone
+/// or a remote can name a branch that way.
+pub(crate) fn check_revision(rev: &str) -> Result<(), String> {
+    if rev.starts_with('-') {
+        return Err(format!("not a revision: {rev}"));
+    }
+    Ok(())
+}
+
+/// Refuses a remote git would read as an option (`--receive-pack=<program>`).
+pub(crate) fn check_remote(remote: &str) -> Result<(), String> {
+    if remote.is_empty() || remote.starts_with('-') {
+        return Err("invalid remote".to_string());
+    }
+    Ok(())
 }
 
 pub(crate) fn folder_diff_args(ref_a: &str, ref_b: &str) -> Vec<String> {
@@ -1034,16 +1070,42 @@ pub(crate) fn guess_mime_from_ext(path: &str) -> &'static str {
     }
 }
 
+/// The folder name a clone of `url` gets: its last segment, one `.git` suffix
+/// removed. A backslash separates too: on Windows, `x/..\\..\\y` would
+/// otherwise be one name that leaves the chosen folder. Mirrored by
+/// `repoNameFromUrl` in `utils/cloneName.ts` and in the dev-server.
 pub(crate) fn repo_name_from_url(url: &str) -> Option<String> {
-    let trimmed = url.trim().trim_end_matches('/').trim_end_matches(".git");
-    if trimmed.is_empty() {
-        return None;
-    }
-    let last = trimmed.rsplit(['/', ':']).next()?;
-    if last.is_empty() {
-        None
-    } else {
-        Some(last.to_string())
+    let trimmed = url.trim().trim_end_matches(['/', '\\']);
+    let trimmed = trimmed.strip_suffix(".git").unwrap_or(trimmed);
+    let name = trimmed.rsplit(['/', '\\', ':']).next()?;
+    let only_dots = name.chars().all(|c| c == '.' || c == ' ');
+    (!only_dots).then(|| name.to_string())
+}
+
+#[cfg(test)]
+mod repo_name_tests {
+    use super::repo_name_from_url;
+
+    #[test]
+    fn repo_name_from_url_cases() {
+        for (url, name) in [
+            ("https://github.com/org/repo.git", Some("repo")),
+            ("https://github.com/org/repo/", Some("repo")),
+            ("git@github.com:org/repo.git", Some("repo")),
+            ("git@host:repo", Some("repo")),
+            ("C:\\src\\repo", Some("repo")),
+            ("https://h/x/foo.git.git", Some("foo.git")),
+            ("https://h/x/.github", Some(".github")),
+            ("https://h/x/.git.git", Some(".git")),
+            ("https://h/x/..\\.vscode\\extensions\\evil", Some("evil")),
+            ("https://h/x\\.GIT", Some(".GIT")),
+            ("https://h/x/..", None),
+            ("https://h/x/. .", None),
+            ("https://h/x/.git", None),
+            ("  ", None),
+        ] {
+            assert_eq!(repo_name_from_url(url).as_deref(), name, "{url}");
+        }
     }
 }
 

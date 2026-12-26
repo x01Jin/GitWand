@@ -5,6 +5,122 @@ description: Release history for GitWand — the native Git client with AI confl
 
 # Changelog
 
+## v3.15.6 — December 2026
+
+### Your other worktrees stay yours
+
+Git remembers each worktree, even while its folder is out of sight on a disk that is not connected. When GitWand removed a worktree, finished a task, or undid a failed creation, it also cleaned up every worktree whose folder was missing at that moment. Your files stayed on the disk, but Git lost track of the worktree, with its staged changes and any commit made outside a branch. The `gitwand` command could do the same after regenerating a lockfile.
+
+GitWand now forgets only the worktree it is dealing with. "Prune stale" remains for the others, but it first names them, asks you, and reminds you to connect the disk if one of them is there.
+
+### Automations stay in their lane
+
+A custom automation can rebuild a file in conflict, a lockfile for instance, then commit the result. It committed everything: if other files were still in conflict, they went in too, with Git's conflict markers inside. An automation now runs only when every file in conflict is one that its rule names, and commits only when no conflict marker is left in them. Otherwise it stops and names the files to settle.
+
+If you have used an automation since v3.11.1 while several files were in conflict, search your project for lines starting with `<<<<<<<`.
+
+## v3.15.5 — December 2026
+
+This is a second security release, the result of a wider check that followed v3.15.4. Please update.
+
+### Names that Git took for options
+
+A repository, or the server it comes from, chooses the names of its branches and tags. GitWand passed some of them to Git without checking that they were not options in disguise. This concerned the branch followed by a submodule, the default branch used as the base of a new worktree or task, release notes, AI suggestions and pull request texts, single tag pushes, remote branch deletion, and Azure DevOps and Bitbucket pull requests.
+
+Depending on the case, a crafted name could overwrite a file or a submodule's local branch, or drop uncommitted changes. It could also name a program to run, but on your machine only when the remote is a local folder or a mounted share. Over ssh the command goes to the server, and over https Git ignores it. All these names are now checked first.
+
+### Submodules are checked before they open
+
+Opening a submodule in a tab runs Git in its folder. A repository could hold an ordinary folder built to pass for a submodule, and opening it ran a program chosen by its author. Cloning or opening the repository was not enough: it took a click on that entry in the submodule list, or on the submodule badge of an older commit. GitWand now checks the folder first, and tells you when it does not open it. Submodules with a space in their path, which used to be cut short, are now shown and opened correctly.
+
+### Worktrees go where you expect them
+
+A project can choose the folder of its worktrees in `.gitwandrc`. A repository could use it to have its files written anywhere you can write. Folders inside the repository or directly beside it work as before. For any other folder, GitWand now shows it and asks, once per repository and folder. Files copied into a new worktree can no longer follow a link out of it either.
+
+### Cleaning up after a merge
+
+After a merge, GitWand offers to delete the branch, and its copy on the remote too. That second part never worked: it looked for a tag of the same name instead. The branch is now really deleted from the remote, and GitWand tells you when the remote refuses.
+
+### Nothing is settled behind your back
+
+Some conflicts leave no marker in the file: an image changed on both sides, a file deleted on one of them, a text in an old encoding. GitWand took the absence of markers for a resolution. When it applied a merge or a rebase from its preview, or resolved a paused rebase by itself, it could empty such a file, keep one version without mentioning the other, or bring back a deleted file, then commit and announce a success. A hunk you had left out of the preview could even be committed with its markers.
+
+GitWand now leaves these files alone. It stops, names them, and lets you choose what to keep. ⌘S in the merge editor no longer touches them either. And when a resolution cannot be saved, because the file is read-only for instance, GitWand says so instead of staging the unresolved file.
+
+If you merged or rebased binary or non-UTF-8 files with GitWand, check that none of them is empty. If one is, a merge keeps both versions in Git's history; after a rebase, yours may only be recoverable for about 30 days. The 3.15.5 entry of [CHANGELOG.md](https://github.com/devlint/GitWand/blob/main/CHANGELOG.md) gives the commands that find the commit and bring the file back.
+
+Two more kinds of conflict are now handled for what they are. A symbolic link changed on both sides is a choice between two links, never a text to write into the file it points to. And a file with accents in its name, such as `café.ts`, can be opened and settled like any other.
+
+### One file means one file
+
+Git reads some characters in a file name as a pattern: `*` stands for every file, and `[id].tsx` also means `i.tsx`. GitWand passed the names as they were, so discarding such a file could also throw away the changes of its neighbours, and staging it could stage them too. The diff mixed them up as well: it could show the lines of a neighbour as if they were in the file you had opened. A name now always means that one file, or that one folder, and an empty selection means nothing at all.
+
+### A branch is not a file
+
+If a branch had just been deleted elsewhere and a file had the same name, say `docs`, switching to it restored the file instead: your unsaved changes in it were lost, and GitWand announced a successful switch. It now refuses the switch, and leaves the file alone.
+
+### Stacks remember absent worktrees
+
+A worktree can go out of sight: its folder was moved, or it sits on a disk that is not plugged in. GitWand used to forget the branch checked out there. Restacking could then leave it behind, rebase the next branch without it and still announce a success. It could also move a branch that had no commit yet, or delete a merged one. That stack now waits until the worktree is found again, and the message gives the command to run, whether you moved the folder or deleted it. Your other stacks are not affected.
+
+### Your project settings stay yours
+
+Saving the AI settings of a project rewrites its `.gitwandrc`. If GitWand could not understand that file, or if you switched projects while it was loading, your other settings could be lost. GitWand now tells you when it cannot read the file, and leaves it alone.
+
+### Are you affected?
+
+Versions 3.13.0 to 3.15.4 are affected by all of the security problems above, and some of them go back much further. The [technical changelog](https://github.com/devlint/GitWand/blob/main/CHANGELOG.md) gives the first version for each.
+
+## v3.15.4 — December 2026
+
+This is a security release. Please update.
+
+### A clone can no longer land in a `.git` folder
+
+GitWand names the folder of a new clone after the last part of its address. An address ending in `/.git.git` therefore gave a folder named `.git`, and nothing stopped it. A repository built for the purpose could then pass for the Git folder of the parent directory: running Git in any plain folder beside it, from GitWand or from your own terminal, would execute commands chosen by its author.
+
+It took pasting such an address and starting the clone, in a directory that was not itself a repository. The dialog did show the destination, but without a word of warning. This name and every variant Git could take for it are now refused. Forks, submodules and worktrees follow the same rule, as a precaution.
+
+### On Windows, a clone stays in the folder you chose
+
+An address containing backslashes could name a destination outside the chosen directory. GitWand now keeps only the last part of the name.
+
+### Are you affected?
+
+Both problems exist in versions 2.0.0 to 3.15.3. To check for the first one, look in the directories where you keep your clones: a `.git` folder (in any case) that itself contains another `.git` folder most likely came from such a clone. Rename it without running Git there, and rename it back if it turns out to be yours. A `.git` folder with no `.git` inside is an ordinary repository: do not delete it.
+
+### Up-to-date development tools
+
+Three development dependencies (`vite`, `parse5` and `semver`) received their security updates. None of them ships in the app or in the npm packages.
+
+## v3.15.3 — December 2026
+
+This release only contains fixes, and the first ones matter: GitWand could lose lines in a file it reported as resolved. If you merge changelogs or other Markdown files with GitWand, please update.
+
+### Merges that keep everything
+
+In a Markdown file, GitWand matched sections by their heading alone. A changelog has one "Fixed" heading per version, so one section could replace another, and its entries disappeared from a file marked as resolved. Sections are now told apart by the headings above them too.
+
+The structural merge, which works on TypeScript, JavaScript, Python, Go and Rust declarations, had a similar problem: when both sides had added code at the same place, yours could be dropped. It is used by `gitwand resolve --llm-fallback` and by programs that call `resolveAsync()`.
+
+Both now check their result. If a line went missing, if a removed one came back, or if two sections or declarations cannot be told apart, the conflict is left to you. You will see a few more open conflicts than before, for example when two versions were added at the same place in a changelog.
+
+### Staging part of a Windows file
+
+Staging a single hunk or a few lines failed with "patch does not apply" in files with CRLF line endings, and on a last line without a final newline. Both now work, and so does splitting a commit that contains them.
+
+### Accents in older files
+
+Files saved in Latin-1 or Windows-1252 are still common. When GitWand read one as UTF-8 and wrote it back, each accented letter could turn into a `�`. It no longer writes such a file back from its decoded text. Staging part of a line it cannot read is refused, with the advice to stage the whole file; the CLI and the MCP server leave the conflicted file untouched and name it; and "Add to .gitignore" no longer empties a `.gitignore` in one of these encodings.
+
+### Removing a worktree, with the list of what goes
+
+Removing a worktree also deletes the files Git ignores, such as a `.env` or a local database, and the snapshot GitWand takes first does not contain them. The dialog now shows how many there are and names the first ones. After a merge-back, GitWand asks before removing a worktree that holds some.
+
+### More accurate answers for agents
+
+Two answers of the MCP server understated what GitWand can do: `gitwand://repo/conflicts` always counted zero conflicts it could resolve, and `gitwand_explain_hunk` always said "not resolved". They now agree with `gitwand_status`.
+
 ## v3.15.2 — December 2026
 
 ### Conflicts in CRLF files, resolved again
