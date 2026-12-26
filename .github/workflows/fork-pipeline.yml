@@ -31,7 +31,7 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
-          token: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ secrets.FORK_SYNC_TOKEN || secrets.GITHUB_TOKEN }}
 
       - name: Configure git
         run: |
@@ -40,6 +40,8 @@ jobs:
 
       - name: Merge upstream main into main
         id: main
+        env:
+          HAS_SYNC_TOKEN: ${{ secrets.FORK_SYNC_TOKEN != '' }}
         run: |
           set -euo pipefail
           git remote add upstream https://github.com/devlint/GitWand.git || true
@@ -48,7 +50,16 @@ jobs:
           git merge --no-edit upstream/main
           after=$(git rev-parse HEAD)
           if [ "$before" != "$after" ]; then
-            git push origin main
+            if ! git push origin main; then
+              if [ "$HAS_SYNC_TOKEN" != "true" ] && [ -n "$(git diff --name-only "$before..$after" -- .github/workflows/)" ]; then
+                {
+                  echo "### Upstream sync blocked by workflow change"
+                  echo "Upstream modified files under \`.github/workflows/\`. The default \`GITHUB_TOKEN\` cannot push workflow edits."
+                  echo "Either push the merge locally or configure a \`FORK_SYNC_TOKEN\` secret with \`workflow\` permission."
+                } >> "$GITHUB_STEP_SUMMARY"
+              fi
+              exit 1
+            fi
             echo "changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "changed=false" >> "$GITHUB_OUTPUT"
@@ -61,7 +72,9 @@ jobs:
           git fetch origin custom main
           before=$(git rev-parse origin/custom)
           git checkout -B custom origin/custom
-          git merge --no-edit origin/main
+          if ! git merge-base --is-ancestor origin/main HEAD; then
+            git merge --no-ff -m "Merge branch 'main' into custom [skip ci]" origin/main
+          fi
           after=$(git rev-parse HEAD)
           if [ "$before" != "$after" ]; then
             git push origin custom
@@ -80,6 +93,16 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
+          has_issues=$(gh api "repos/$GITHUB_REPOSITORY" --jq '.has_issues' 2>/dev/null || echo "false")
+          if [ "$has_issues" != "true" ]; then
+            echo "::warning::Automatic upstream sync failed. Issues are disabled on $GITHUB_REPOSITORY; inspect $RUN_URL."
+            {
+              echo "### Upstream sync failed"
+              echo "No changes were pushed to \`custom\`. Issues are disabled on \`$GITHUB_REPOSITORY\`, so no issue was opened."
+              echo "Run: $RUN_URL"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search 'Upstream sync failed in:title' --json number --jq 'length')
           if [ "$existing" = "0" ]; then
             gh issue create --repo "$GITHUB_REPOSITORY" \
