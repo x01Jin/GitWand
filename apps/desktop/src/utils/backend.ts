@@ -148,6 +148,26 @@ export async function resolveTreeConflict(
   if (!res.ok) throw new Error(`Failed to resolve tree conflict: ${res.status}`);
 }
 
+/**
+ * Those of `paths`, named from the root of the checkout as `getConflictedFiles`
+ * does, whose file on disk still holds conflict markers, looked for in its
+ * bytes, whatever its encoding, at the lengths git uses for it. Absent
+ * files, links and submodules hold none; a file that cannot be read throws.
+ */
+export async function leftoverConflictMarkers(cwd: string, paths: string[]): Promise<string[]> {
+  if (isTauri()) {
+    return tauriInvoke<string[]>("leftover_conflict_markers", { cwd, paths });
+  }
+  const res = await devFetch(`${DEV_SERVER}/api/leftover-conflict-markers`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ cwd, paths }),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error);
+  return data;
+}
+
 export interface ReconstructedConflict {
   content: string;
   wtMatchesSide: boolean;
@@ -197,22 +217,27 @@ export async function readFile(cwd: string, path: string): Promise<string> {
 /**
  * Write a file's content back to disk.
  */
+/** `noFollow`: refuse a path that is, or goes through, a symlink, instead of writing its target. */
 export async function writeFile(
   cwd: string,
   path: string,
   content: string,
+  { noFollow = false }: { noFollow?: boolean } = {},
 ): Promise<void> {
   if (isTauri()) {
     // Rust backend validates that `path`, resolved under `cwd`, stays inside cwd.
-    await tauriInvoke("write_file", { cwd, path, content });
+    await tauriInvoke("write_file", { cwd, path, content, noFollow });
     return;
   }
   const res = await devFetch(`${DEV_SERVER}/api/write-file`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ cwd, path, content }),
+    body: JSON.stringify({ cwd, path, content, noFollow }),
   });
-  if (!res.ok) throw new Error(`Failed to write ${path}`);
+  if (!res.ok) {
+    const reason = await res.json().then((d) => d?.error).catch(() => null);
+    throw new Error(reason || `Failed to write ${path}`);
+  }
 }
 
 /**
@@ -549,6 +574,10 @@ export interface DiffLine {
   content: string;
   oldLineNo?: number;
   newLineNo?: number;
+  /** The line ends with `\r\n` (`content` leaves the `\r` out). */
+  cr?: boolean;
+  /** Last line of a file with no final newline. */
+  noNewline?: boolean;
 }
 
 export interface DiffHunk {
@@ -1462,7 +1491,7 @@ export interface RestackRefusal {
   branch: string | null;
   /** The worktree holding `branch` (`occupied`, `occupied_rebasing`). */
   path: string | null;
-  /** The code's value: a commit count (`parent_behind`), a git version (`git_too_old`), a fetch error (`fetch_failed`). */
+  /** The code's value: a commit count (`parent_behind`), a git version (`git_too_old`), a fetch error (`fetch_failed`), `"missing"` when the worktree's folder is not at its place, `"replaced"` when it no longer leads to the worktree (`occupied`, `occupied_rebasing`). */
   detail: string | null;
 }
 
@@ -4245,7 +4274,17 @@ export async function worktreeResolveBase(cwd: string): Promise<WorktreeBaseInfo
  */
 export async function worktreeCreate(
   cwd: string,
-  req: { name: string; base?: string; branch?: string; path?: string; kind: WorktreeKind },
+  req: {
+    name: string;
+    base?: string;
+    branch?: string;
+    path?: string;
+    kind: WorktreeKind;
+    /** `path` was filled in from the repository's settings, not by the user. */
+    pathFromSettings?: boolean;
+    /** The folder the user accepted after a `worktree-dir-unconfirmed` refusal. */
+    confirmedDir?: string;
+  },
 ): Promise<CreatedWorktree> {
   const args = {
     cwd,
@@ -4254,6 +4293,8 @@ export async function worktreeCreate(
     branch: req.branch ?? null,
     path: req.path ?? null,
     kind: req.kind,
+    confirmedDir: req.confirmedDir ?? null,
+    pathFromSettings: req.pathFromSettings ?? false,
   };
   if (isTauri()) {
     return tauriInvoke<CreatedWorktree>("worktree_create", args, IPC_TIMEOUT.NETWORK);
@@ -4337,6 +4378,11 @@ export interface WorktreeGuard {
   teardown_required: boolean;
   branch: string | null;
   lock_reason: string | null;
+  /**
+   * What git ignores there: no snapshot holds it, so removing deletes it for
+   * good. `sample`: the first ones, files before folders. null: not read.
+   */
+  ignored: { count: number; sample: string[] } | null;
 }
 
 /** Removal steps 1–3: processes still running block it, then no snapshot. */
@@ -4454,21 +4500,27 @@ export async function worktreeMergeBackFastForward(cwd: string, path: string, ta
 }
 
 /** v3.13 — a `removal` or `merge-back-task` snapshot as a new worktree (spec §9). */
-export async function snapshotRestoreAsWorktree(cwd: string, id: string, name?: string): Promise<CreatedWorktree> {
-  if (isTauri()) return tauriInvoke<CreatedWorktree>("snapshot_restore_as_worktree", { cwd, id, name: name ?? null });
-  return devPost<CreatedWorktree>("/api/snapshot-restore-as-worktree", { cwd, id, name: name ?? null }, "Failed to restore the snapshot as a worktree");
+export async function snapshotRestoreAsWorktree(
+  cwd: string,
+  id: string,
+  name?: string,
+  confirmedDir?: string,
+): Promise<CreatedWorktree> {
+  const args = { cwd, id, name: name ?? null, confirmedDir: confirmedDir ?? null };
+  if (isTauri()) return tauriInvoke<CreatedWorktree>("snapshot_restore_as_worktree", args);
+  return devPost<CreatedWorktree>("/api/snapshot-restore-as-worktree", args, "Failed to restore the snapshot as a worktree");
 }
 
-/** Prune stale worktree administrative files. */
-export async function gitWorktreePrune(cwd: string): Promise<void> {
+/** Forget the worktrees of `paths` whose folder is gone, and no other. */
+export async function gitWorktreePrune(cwd: string, paths: string[]): Promise<void> {
   if (isTauri()) {
-    await tauriInvoke("git_worktree_prune", { cwd });
+    await tauriInvoke("git_worktree_prune", { cwd, paths });
     return;
   }
   const res = await devFetch(`${DEV_SERVER}/api/git-worktree-prune`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ cwd }),
+    body: JSON.stringify({ cwd, paths }),
   });
   if (!res.ok) throw new Error(`Failed to prune worktrees: ${res.status}`);
 }
@@ -4686,6 +4738,26 @@ export async function gitSubmoduleList(cwd: string): Promise<SubmoduleEntry[]> {
   return res.json();
 }
 
+/**
+ * What is at `path` (relative to `cwd`) before it is opened as a repository:
+ * `ok`, `not-initialized` (no `.git` there), or `refused` (git would find a
+ * repository there that the user never chose). Rejects when it cannot tell.
+ */
+export async function gitCheckEmbeddedRepo(
+  cwd: string,
+  path: string,
+): Promise<"ok" | "not-initialized" | "refused"> {
+  if (isTauri()) {
+    return tauriInvoke<"ok" | "not-initialized" | "refused">("git_check_embedded_repo", { cwd, path });
+  }
+  const res = await devFetch(
+    `${DEV_SERVER}/api/git-check-embedded-repo?cwd=${encodeURIComponent(cwd)}&path=${encodeURIComponent(path)}`,
+  );
+  const body = await res.json();
+  if (!res.ok) throw new Error(body?.error ?? `HTTP ${res.status}`);
+  return body;
+}
+
 export interface SubmoduleUpdate {
   path: string;
   /** Commits the checked-out submodule commit is behind its branch tip. */
@@ -4695,8 +4767,8 @@ export interface SubmoduleUpdate {
 
 /**
  * Fetch each initialized submodule and report those whose tracked branch has
- * new commits ahead of the checked-out one. Network-bound — call on demand
- * (panel open), never on a poll.
+ * new commits ahead of the checked-out one. Network-bound: called each time a
+ * repository is opened and on an explicit refresh, never on a poll.
  */
 export async function gitSubmoduleCheckUpdates(cwd: string): Promise<SubmoduleUpdate[]> {
   if (isTauri()) {

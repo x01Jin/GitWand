@@ -7,6 +7,84 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.15.6] - 2026-12-24
+
+### Fixed
+
+- **Worktrees on a disk that is not connected are no longer forgotten.** GitWand ran `git worktree prune`, which unregisters every worktree whose folder is absent at that moment. Git then lost what it keeps outside that folder: staged changes, a detached HEAD, the reflog. The files in the folder were untouched. It ran without a question when a scratch task was merged back or discarded (2.20.0 to 3.15.5), when a worktree or task was removed, or its creation or restore was undone after an error (3.13.0 to 3.15.5), and in `gitwand resolve` when Git could not remove the temporary folder used to regenerate a lockfile (3.9.0 to 3.15.5). GitWand now forgets only the worktree it is dealing with. Git's own automatic clean-up (`git gc`) can still forget a worktree whose folder is absent and that has not been used for about 3 months, unless it is locked.
+- **"Prune stale" asks first.** The button of the worktree manager (since 1.6.3) now names the worktrees it would forget, says that one on a disk that is not connected would be lost too, and touches only those. A locked worktree is never forgotten, as before.
+- **The advice for a branch held by a missing worktree** no longer says to run `git worktree prune`, which had the same effect: it names what forgets that worktree only.
+- **A custom automation no longer commits the conflicts of other files.** Run from the merge editor, it staged everything and committed: the other files in conflict went in as they were, markers included, and the conflict looked settled (3.11.1 to 3.15.5). It now does nothing while a file its trigger does not name is in conflict, and commits nothing while one that it names still holds conflict markers, whatever its encoding; a message names the files. A file its trigger names that has no markers (deleted on one side, binary, a link, a submodule) is committed as the command left it. A text with a line that looks like a conflict marker is refused too: settle it in the merge editor. A rule without a commit message runs as before.
+
+## [3.15.5] - 2026-12-23
+
+### Security
+
+Names chosen by a repository or its remote could reach git as options. Where git then runs a program, it runs on your machine only if the remote is a local path, `file://` or a mounted share: over ssh the command goes to the server, and over https git ignores it.
+
+- **Submodules.** The `branch` of a `.gitmodules` file is checked before the fetch that looks for new commits when a repository is opened. A crafted one could overwrite a local branch of an initialised submodule, or name a program to run; git refuses by default to clone the local submodule this last case needs (3.2.0 to 3.15.4).
+- **New worktrees and tasks.** The name of the remote's default branch is checked before it is fetched as their base; it could name a program to run (3.13.0 to 3.15.4).
+- **Branches and tags named like an option.** One called `--output=<file>` could create or overwrite a file when it was used for release notes or an AI pull request description (1.4.0 to 3.15.4), an AI tag suggestion (1.9.0) or an AI pull request summary (3.5.0). Pushing a single tag (1.9.0), deleting a remote branch (2.15.0), and Azure DevOps (2.19.0) and Bitbucket (2.10.0) pull requests now check these names too.
+- **A remote branch named `-f`.** Choosing it in the branch list ran `git checkout -f` and dropped uncommitted changes to tracked files (1.0.1 to 3.15.4). Since 3.8.0 a snapshot is taken first, unless snapshots are turned off, so they can be restored from the Time Machine.
+- **Where new worktrees go.** The `worktree.dir` of a repository's `.gitwandrc` could place them in any folder you can write to. GitWand now asks before using a folder that is neither inside the repository nor directly beside it, remembers your answer for that repository and that folder, and never uses a git folder (3.13.0 to 3.15.4).
+- **Files copied into a new worktree** (`worktree.include`) no longer follow a link of the repository out of it: a copy of an ignored file such as `.env` could land elsewhere (3.13.0 to 3.15.4).
+- **Opening a submodule or a nested repository.** The folder is now checked first. A repository could hold an ordinary folder built to pass for a Git folder; opening it from the submodule list, or from the badge of an older commit in the Git Tree, ran a program named in its configuration, wherever the repository was cloned from. Cloning or opening the repository was not enough: it took that click (1.6.3 to 3.15.4). GitWand now says why such a folder, or a submodule that is not initialized, is not opened. A folder you pick yourself is opened as before.
+
+### Fixed
+
+- **A conflicted file that nobody settled is no longer committed.** A conflict without markers in the file was taken for a resolved one. Applying a merge, rebase or cherry-pick from its preview, a restack or a merge-back (3.11.0 to 3.15.4), and "Auto-resolve" on a paused rebase (3.1.0 to 3.15.4), could then finish and report success although:
+  - a binary, or a text that is not UTF-8, had been emptied (since 3.10.1);
+  - a binary made of plain characters kept our version, without a word about the other;
+  - a file deleted on one side was kept, or an empty file created in place of an absent one;
+  - a file you had edited by hand, without staging it, was committed without the question GitWand asks about it;
+  - a hunk you had left out of the preview was committed with its conflict markers.
+
+  These files are now neither written nor staged. The operation stops, stays in progress and names them, and you choose what to keep in each. Saving with ⌘S or Ctrl+S in the merge editor no longer empties them either, which it did even while you were working on another file (3.10.1 to 3.15.4). With `rerere.enabled` and without `rerere.autoUpdate`, a file that git filled in with a resolution it had recorded is now one of those that ask for a choice.
+
+  If one of your files was emptied by a merge, both versions are still in Git's history. After a rebase, the version of the branch you rebased onto is too; yours is in the reflog, which Git keeps for 30 days by default, or on a remote or a clone that still has the old branch. To find the commits where a file became empty:
+
+  ```bash
+  git log --all -m --raw --no-abbrev --diff-filter=M --find-object=e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+  ```
+
+  To get a file back from a merge, `git show <merge>^1:<file>` prints our version and `git show <merge>^2:<file>` theirs; add `> <copy>` to write it to a file. A file that one side had deleted may not be listed. For a rebase, `git reflog <branch>` lists the commits as they were before, and `git show <old commit>:<file>` prints your version; `git show <commit>^:<file>`, with the rebased commit, prints the other.
+- **A symbolic link in conflict is never written through.** When both sides had changed where it points, "Reconstruct conflict" then a save could write the merged text, or conflict markers, into the file it leads to, over your uncommitted changes, and stage our link (2.22.0 to 3.15.4). GitWand now asks which link to keep, also when it leads nowhere or out of the repository, and refuses to save a conflict through a link.
+- **A conflict in a file with accents in its name** can be opened and settled, and is named as it is on disk. `café.ts` was read as `"caf\303\251.ts"` (1.0.1 to 3.15.4). The changes listed under a scope and the merge and rebase previews name such files correctly too.
+- **"Auto-resolve" on a paused rebase says why it stops** when the conflicts left are outside the folder of the scope: it names the files and tells you to show the whole repository. It seemed to do nothing.
+- **A resolution that could not be saved is no longer staged.** When a file could not be written (read-only, full disk), GitWand staged it all the same, with git's conflict markers still in it. It now stays in conflict, nothing continues, and a message names the file and the reason. Once it can be written, ⌘S or Ctrl+S saves and stages it (1.0.1 to 3.15.4).
+- **Taking their version of a submodule in conflict** now records their commit. It recorded the one checked out in the submodule, usually ours, or failed when there was none. The editor also says what to do next, updating the submodule, instead of calling it a file it cannot read.
+- **A file name is no longer read as a pattern.** Git gives a meaning to `*`, `?`, `[…]` and a leading `:` in a name. Discarding a file named `*` also reverted every other modified file, and one named `[id].tsx` also reverted `i.tsx` (1.0.1 to 3.15.4; since 3.8.0 a snapshot is taken before a discard, unless snapshots are turned off). Discarding, staging, unstaging, choosing a side of a deleted-or-modified conflict, absorbing, and updating or adding a submodule now act on that name alone. So does the diff: that of `[id].tsx` also held the changes of `i.tsx`, whose lines could then be staged into `[id].tsx`, and an untracked `[id].tsx` beside a tracked `i.tsx` showed nothing. The explanation of a blamed line and the history given to the AI for a conflict no longer include the neighbour either.
+- **Switching to a branch that no longer exists never touches a file.** When the branch had just been deleted elsewhere and a file or folder had its name, git restored that file: its unsaved changes were lost and the switch was reported as done. Switching, checking out a commit or an Azure DevOps pull request, and resetting to a commit now fail instead.
+- **An empty list of files does nothing.** Asked to discard no untracked file, or to unstage no file, the backend deleted the untracked files of the opened folder, or unstaged everything.
+- **A stack leaves alone a branch whose worktree is out of sight.** The branch of a worktree moved by hand, on a disk that is not connected, or unreadable, was not seen as held (3.14.0 to 3.15.4). In the middle of a stack, a restack left it behind, rebased the branch above without it and reported success. A branch without a commit of its own was moved, and its folder then showed the parent's changes as deleted. A merged parent could be deleted. Git itself refused only at the top of the stack. Such a branch now counts as held: only its own stack is refused, and the message says what to run, according to whether the folder moved, was deleted or was replaced. A worktree that is both locked and out of sight, or whose link to the repository is broken, no longer blocks the other stacks, and one opened where another used to be is no longer taken for it.
+- **Submodules with a space in their path** are listed, checked for updates and opened by their whole path, and those with accents have their badge in the Git Tree. A submodule that is not initialized no longer shows the branches of the repository around it.
+- **"Also delete from remote", offered after a merge, now deletes the branch.** It asked the remote to delete a tag of that name and showed nothing when that failed: the branch stayed, and a tag called like the branch would have been deleted instead. It now deletes the branch on the remote it tracks, never one of another name, and shows a refusal.
+- **The AI settings no longer overwrite a `.gitwandrc` they did not read.** When the file was not valid JSON, or the repository changed while it was being read, "Save" could replace it with these settings alone, or with those of the previous repository, and its policy, hooks and secret patterns were lost. The panel now says that it could not read the file and saves nothing, and it only ever writes the settings of the repository on screen.
+
+## [3.15.4] - 2026-12-22
+
+### Security
+
+- **Cloning can no longer create a folder named `.git`.** The Clone dialog takes the folder name from the address, so one ending in `/.git.git` (or in `/.GIT` on macOS and Windows) cloned the repository into `<parent>/.git`, when the parent had no `.git` of its own. If that repository's own files imitate the inside of a git folder, every plain folder below the parent becomes a working tree of it, and git (in GitWand or in your terminal) runs the commands named in its `config`. It took pasting such an address and starting the clone; the dialog showed the destination without a warning. That name and its variants (case, the Windows spellings, invisible characters) are now refused, in the dialogs and in the backend, for a clone and, as a precaution, for a fork, a submodule and a worktree.
+- **On Windows, a clone always lands inside the folder you chose.** An address with backslashes, such as `…/..\folder`, could name a destination outside it.
+- Versions 2.0.0 to 3.15.3 are affected by both: please update. To check for the first one, look in the folders where you keep your clones: a `.git` folder (in any case) which itself contains a `.git` folder most likely came from such a clone. Rename it without running git there, and rename it back if it turns out to be yours. A `.git` folder with no `.git` inside is an ordinary repository: do not delete it.
+- **Patched development dependencies**: `vite` 6.4.6, `parse5` 8.1.1 (denial of service, through jsdom and vsce) and `semver` 7.8.6 (ReDoS, through vsce). None of them ships in the app or the npm packages. `cargo deny` ignores RUSTSEC-2026-0706 (`git2` 0.20, `DiffBinaryFile::data()`), which GitWand never calls.
+
+## [3.15.3] - 2026-12-22
+
+### Changed
+
+- **Removing a worktree names the ignored files it deletes for good.** The snapshot taken before a removal holds modified and untracked files, never the ones git ignores (`.env`, a local database, `node_modules`). The removal dialog only said so in general; it now gives their count and the first names, files before folders. After a merge-back, "Remove the worktree" no longer starts by itself when there are some (or when they could not be read): it asks first.
+- **The desktop main-bundle budget is raised to 1,018 KB** (measured at 1,041,978 bytes): line endings in rebuilt patches and the ignored-files warning.
+
+### Fixed
+
+- **A Markdown merge no longer loses a section whose heading appears twice.** Sections were matched by their heading alone, so in a changelog with one `### Fixed` per version, one replaced the other and its entries vanished from a file reported as resolved. A section is now identified by its heading and its parent headings, and the line after the conflict is taken into account; when that is still ambiguous, or when the merge would put a section under another parent, lose a line or bring back one that a side removed, the conflict is left to you. A `# comment` in a code block is no longer read as a heading. Some Markdown conflicts that used to be merged, rightly or not, are now left open, such as two versions added at the same place.
+- **The structural merge (TypeScript, JavaScript, Python, Go, Rust) no longer drops one side's additions.** When both sides had added code at the same place, ours was taken for the original text and discarded, with a "certain" confidence. A statement changed on both sides (`TIMEOUT = 20` and `TIMEOUT = 30`) was kept twice. It now declines a conflict that has no base section, a statement both sides changed, a name both sides declared, a file where two declarations cannot be told apart, and any result that lost a line or brought back a removed one. Our additions also keep their place instead of going to the end of the file, after the code that uses them. Reachable with `gitwand resolve --llm-fallback` and through `resolveAsync()`.
+- **Staging a hunk or lines works in CRLF files and on a last line without a final newline.** `git apply` refused the patch ("patch does not apply"), because GitWand rebuilt it without the `\r` or the `\ No newline at end of file` marker. Splitting a commit had the same problem. The user's `apply.whitespace` setting no longer alters what is staged.
+- **Files that are not UTF-8 (Latin-1, Windows-1252) are no longer altered.** Decoding such a file as text replaces each accented byte with `�`, and GitWand could write that back. Staging, unstaging or splitting off a line with such a character is now refused, with a message that says to stage the whole file (its other lines can still be staged one by one). `gitwand resolve` and the MCP tools leave such a conflicted file untouched and name it; `gitwand resolve --ci` then exits with 1. A conflict rebuilt from the index in the merge editor is refused in the same case. "Add to .gitignore" no longer empties a `.gitignore` that is not UTF-8.
+- **MCP: `gitwand://repo/conflicts` and `gitwand_explain_hunk` say what GitWand really settles.** The first always reported 0 auto-resolvable hunks, the second always `resolved: false`. Both now give the same answer as `gitwand_status`.
+
 ## [3.15.2] - 2026-12-10
 
 ### Added
@@ -1890,7 +1968,11 @@ Design-system foundations — the app header and every overlay now ride on a sha
 - CI pipeline via GitHub Actions (Node 18, 20, 22)
 - 28 tests covering all patterns + real-world scenarios (package.json, Laravel routes, Vue SFC, CSS, .env files)
 
-[Unreleased]: https://github.com/devlint/GitWand/compare/v3.15.2...HEAD
+[Unreleased]: https://github.com/devlint/GitWand/compare/v3.15.6...HEAD
+[3.15.6]: https://github.com/devlint/GitWand/compare/v3.15.5...v3.15.6
+[3.15.5]: https://github.com/devlint/GitWand/compare/v3.15.4...v3.15.5
+[3.15.4]: https://github.com/devlint/GitWand/compare/v3.15.3...v3.15.4
+[3.15.3]: https://github.com/devlint/GitWand/compare/v3.15.2...v3.15.3
 [3.15.2]: https://github.com/devlint/GitWand/compare/v3.15.1...v3.15.2
 [3.15.1]: https://github.com/devlint/GitWand/compare/v3.15.0...v3.15.1
 [3.15.0]: https://github.com/devlint/GitWand/compare/v3.14.0...v3.15.0

@@ -112,6 +112,7 @@ import { spliceHunk } from "./composables/useDiffEdit";
 import { useApplyFromPreview, assertOperationSucceeded, type ApplyOutcome } from "./composables/useApplyFromPreview";
 import { useResolutionMemory, type ResolutionMemoryEntry, type ResolutionStrategy } from "./composables/useResolutionMemory";
 import { useRepoTabs } from "./composables/useRepoTabs";
+import { useSubmoduleTabs } from "./composables/useSubmoduleTabs";
 import { useAiTasks } from "./composables/useAiTasks";
 import { useWorktreeHookTrust } from "./composables/useWorktreeHookTrust";
 import { usePinnedBranches } from "./composables/usePinnedBranches";
@@ -163,8 +164,8 @@ import {
   COMMIT_MESSAGE_SINK_KEY,
   type SettingsSectionTarget,
 } from "./composables/branchPickerBridge";
-import { gitStash, gitStashPop, gitStashList, openInEditor, setGitConfig, gitDiscard, gitAddToGitignore, gitDeleteBranch, gitDeleteTag, gitDeleteRemoteTag, gitRemoteInfo, gitFetch, gitUnpushedTags, gitPushTags, gitMergeBase, gitResetToCommit, gitCommitSubmoduleChanges, gitSubmoduleCheckUpdates, gitWorktreeList, type CommitSubmoduleChange, type RemoveOutcome, worktreeResolveBase, type BaseResolution, type CreatedWorktree, type SnapshotMeta } from "./utils/backend";
-import { useWorktreeCreation, registerSetupRunner } from "./composables/useWorktreeCreation";
+import { gitStash, gitStashPop, gitStashList, openInEditor, setGitConfig, gitDiscard, gitAddToGitignore, gitDeleteTag, gitRemoteInfo, gitFetch, gitUnpushedTags, gitPushTags, gitMergeBase, gitResetToCommit, gitCommitSubmoduleChanges, gitSubmoduleCheckUpdates, gitWorktreeList, type CommitSubmoduleChange, type RemoveOutcome, worktreeResolveBase, type BaseResolution, type CreatedWorktree, type SnapshotMeta } from "./utils/backend";
+import { useWorktreeCreation, registerCreationConfirm, registerSetupRunner } from "./composables/useWorktreeCreation";
 import { registerRemovalHost } from "./composables/useWorktreeRemoval";
 import { registerMergeBackHost } from "./composables/useWorktreeMergeBack";
 import { registerRestackHost, useStacks } from "./composables/useStacks";
@@ -220,6 +221,7 @@ import { resolveDirtySwitchAction, type DirtyFile } from "./utils/branchSwitchDe
 import { resolveDirtyPullAction } from "./utils/pullDirtyDecision";
 import { planDiscard, selectDiscardEntries, summarizeDiscard } from "./utils/discardPlan";
 import { requireOnline } from "./utils/networkGuard";
+import { useConflictSave } from "./composables/useConflictSave";
 // UpdateModal moved above (lazy-loaded); its state lives in useUpdateCheck.
 
 const { theme, toggle: toggleTheme } = useTheme();
@@ -341,6 +343,7 @@ const {
   carryChangesToBranch,
   deleteBranch,
   deleteRemoteBranch,
+  deleteMergedBranch,
   deleteTag,
   deleteRemoteTag,
   renameBranch: doRenameBranch,
@@ -439,7 +442,7 @@ watch(commitReview.lastError, (val) => {
 });
 
 // Monorepo scope (v2.21.0) — restore persisted scope on repo open.
-const { loadScope } = useWorkspaceScope();
+const { loadScope, activeScope } = useWorkspaceScope();
 
 // Applying / popping a stash selects the WIP on the Git Tree: the right rail
 // shows the Changes pane, but no file is auto-opened over the graph.
@@ -640,6 +643,13 @@ const {
   reorderTabs,
 } = useRepoTabs();
 
+const { history: folderHistory, clearHistory: clearFolderHistory } = useFolderHistory();
+const submoduleTabs = useSubmoduleTabs({
+  openTab,
+  knownPaths: () => [...repoTabs.value, ...folderHistory.value].map(({ path }) => path),
+  report: (message) => showDetailToast(message, null, 8000),
+});
+
 // ─── AI-task scratch worktrees (registry + worktree submenu) ──
 const aiTasks = useAiTasks();
 // v3.13: AI tasks now live on `task/<name>`, so the Git Tree knows them by
@@ -717,6 +727,13 @@ watch(
       return;
     }
     if (path !== repoFolderPath.value) {
+      // A restored tab on a submodule: what is there may have changed.
+      const allowed = await submoduleTabs.mayOpen(path);
+      if (activeRepoPath.value !== path) return;
+      if (!allowed) {
+        if (repoFolderPath.value) closeRepo();
+        return;
+      }
       // Restore the persisted monorepo scope before loading, so the first
       // status/log fetch is already scoped (avoids a flash of the full repo).
       await loadScope(path);
@@ -836,14 +853,7 @@ async function onMergeSuccessDeleteBranch(branch: string, alsoRemote: boolean) {
   const cwd = repoFolderPath.value;
   if (!cwd || !branch) return;
   try {
-    await gitDeleteBranch(cwd, branch, false);
-    if (alsoRemote) {
-      // git push <remote> --delete <branch> — same command as for tags
-      const remoteInfo = await gitRemoteInfo(cwd);
-      if (remoteInfo?.name) {
-        await gitDeleteRemoteTag(cwd, remoteInfo.name, branch).catch(() => {/* best-effort */ });
-      }
-    }
+    await deleteMergedBranch(branch, alsoRemote);
     showMergeSuccess.value = false;
     lastMergedBranch.value = null;
     await loadBranches();
@@ -958,23 +968,22 @@ async function advanceToNextConflictOrFinalize() {
   // Continue button is the only way forward, for every operation (design §6).
 }
 
-async function checkAndSaveIfResolved(filePath: string) {
-  const file = mergeFiles.value.find((f) => f.path === filePath);
-  if (!file) return;
+/** Saves and stages a file once it is settled, then goes to the next conflict; ⌘S saves them all. */
+const { saveIfSettled: checkAndSaveIfResolved, saveAll: saveConflicts } = useConflictSave({
+  files: mergeFiles,
+  saveFile,
+  saveAllFiles,
+  stage: stageFiles,
+  next: advanceToNextConflictOrFinalize,
+  fail: (message) => { repoError.value = message; },
+});
 
-  // Still has unresolved conflict markers → nothing to do yet
-  if (file.result.stats.totalConflicts > 0) return;
-
-  // All conflicts resolved → save + stage
-  if (!repoFolderPath.value) return;
-
-  try {
-    await saveFile(filePath);
-    await stageFiles([filePath]);
-    await advanceToNextConflictOrFinalize();
-  } catch (err: any) {
-    repoError.value = `save: ${err?.message || String(err)}`;
-  }
+/** Git's conflicts in the whole repository: the status only has those of the monorepo scope. */
+async function allConflicts(): Promise<string[]> {
+  const listed = repoStatus.value?.conflicted ?? [];
+  if (!activeScope.value || !repoFolderPath.value) return listed;
+  const { getConflictedFiles } = await import("./utils/backend");
+  return [...new Set([...listed, ...(await getConflictedFiles(repoFolderPath.value))])];
 }
 
 /** Wrapped resolve handlers that auto-save when fully resolved */
@@ -1036,6 +1045,8 @@ async function handleResolveFile(path: string) {
 const applyingFromPreview = ref(false);
 const applyOutcome = ref<ApplyOutcome | null>(null);
 
+let applyConflicts: string[] = [];
+
 const { apply: runApplyFromPreview } = useApplyFromPreview({
   cwd: () => repoFolderPath.value ?? "",
   repoState: async () => {
@@ -1060,10 +1071,14 @@ const { apply: runApplyFromPreview } = useApplyFromPreview({
     const { gitRebaseOnto } = await import("./utils/backend");
     return gitRebaseOnto(repoFolderPath.value ?? "", onto);
   },
-  refresh: async () => { await repoRefresh(); await refreshRepoState(); },
+  refresh: async () => {
+    await repoRefresh();
+    await refreshRepoState();
+    applyConflicts = await allConflicts();
+  },
   // git's own conflicted set, not our in-memory list: it is the only thing
   // that knows whether staging actually landed.
-  conflictedPaths: () => repoStatus.value?.conflicted ?? [],
+  conflictedPaths: () => applyConflicts,
   openConflicts: async (cwd) => { await mergeOpenPath(cwd); },
   resolveAll: (opts) => resolveAll(opts),
   saveAll: () => saveAllFiles(),
@@ -1140,6 +1155,8 @@ async function handleResolveTreeConflict(path: string, choice: "ours" | "theirs"
 async function handleReconstructConflict(path: string) {
   // Swap to reconstructed markers; the file now flows through the normal hunk UI.
   await reconstructAndResolve(path);
+  // Rebuilt without any conflict: it is settled.
+  await checkAndSaveIfResolved(path);
 }
 
 async function handleKeepWorkingTree(path: string) {
@@ -1426,28 +1443,18 @@ const submoduleUpdateCount = computed(() => Object.keys(submoduleUpdates.value).
  * Navigate the Git Tree into a submodule. Opens the submodule's working
  * directory as its own repo tab — the tab strip provides the natural
  * "return to parent" affordance, and the tab lifecycle already resets the
- * poller and per-repo composables on the path swap.
+ * poller and per-repo composables on the path swap. An untracked nested
+ * repository (issue #183) is opened the same way.
  */
-function handleOpenSubmodule(path: string) {
-  const parent = repoFolderPath.value;
-  if (!parent) return;
-  const abs = `${parent.replace(/\/+$/, "")}/${path}`;
-  openTab(abs);
-}
-
-/**
- * An untracked nested repository, opened as its own tab (issue #183). Same
- * treatment as a submodule, minus the trailing slash `git status` puts on a
- * directory entry, which `openTab` must not see in the path it keys tabs by.
- */
-function handleOpenNestedRepo(path: string) {
-  handleOpenSubmodule(path.replace(/\/+$/, ""));
+async function handleOpenSubmodule(path: string) {
+  if (repoFolderPath.value) await submoduleTabs.openInside(repoFolderPath.value, path);
 }
 
 // ─── Folder opening ─────────────────────────────────────
 async function handleOpenFolder() {
   const path = await pickFolder();
   if (path) {
+    submoduleTabs.forgetOrigin(path);
     openTab(path);
     await openRepo(path);
     if (viewMode.value === "history" || showGitTree.value) {
@@ -1457,6 +1464,7 @@ async function handleOpenFolder() {
 }
 
 async function handleOpenPath(path: string) {
+  if (!(await submoduleTabs.mayOpen(path))) return;
   openTab(path);
   await openRepo(path);
   if (viewMode.value === "history" || showGitTree.value) {
@@ -2338,6 +2346,7 @@ const termSessions = useTerminalSessions();
 // A new worktree's `setup` runs in a read-only tab listed under `repoPath`;
 // it ends on a ✓/✗ line. Registered once: useWorktreeCreation calls it.
 const worktreeCreation = useWorktreeCreation();
+registerCreationConfirm(askConfirm);
 
 // The hook runners show the panel; output is buffered by the router
 // (terminalOutput.ts) even if the panel never mounts.
@@ -3228,11 +3237,7 @@ const rebaseAutoResolving = ref(false);
 
 /**
  * "Auto-resolve" from the paused-rebase banner: drive the WHOLE rebase to
- * completion. Each iteration resolves the current step (engine first, AI
- * fallback when configured), stages the conflict-free files and runs
- * `--continue`, then re-polls. We stop when the rebase finishes or when a step
- * leaves conflicts we couldn't resolve (the user then takes over). Bounded so a
- * step that never makes progress can't spin forever.
+ * completion (see rebaseAutoResolve.ts), or until a step needs the user.
  */
 async function onRebaseBannerAutoResolve() {
   if (!repoFolderPath.value || rebaseAutoResolving.value) return;
@@ -3243,34 +3248,29 @@ async function onRebaseBannerAutoResolve() {
   const wasRebasing = isRebasing.value;
   try {
     const { gitOperationAction } = await import("./utils/backend");
-    for (let i = 0; i < 100; i++) {
-      await refreshRepoState();
-      // Rebase finished (or no longer paused) — we're done. This loop is
-      // rebase-only, so it stops as soon as the repo is not rebasing.
-      const op = repoOperationState.value;
-      if (!isRebasing.value || !op) break;
-      // Paused without conflicts (e.g. an `edit`/`break` stop) — just advance.
-      if (!op.hasConflict) {
-        await gitOperationAction(cwd, "rebase", "continue");
-        continue;
-      }
-      // Resolve this step.
-      await mergeOpenPath(cwd);
-      await resolveAll({ shouldApply: applyPredicateFor });
-      await saveAllFiles();
-      const resolved = mergeFiles.value
-        .filter((f) => f.result.stats.totalConflicts === 0)
-        .map((f) => f.path);
-      if (resolved.length) await stageFiles(resolved);
-      await repoRefresh();
-      // Couldn't fully resolve this step → stop and hand back to the user.
-      if (repoStatus.value && repoStatus.value.conflicted.length > 0) break;
-      // Step clear → advance the rebase and loop.
-      await gitOperationAction(cwd, "rebase", "continue");
-    }
+    const { rebaseAutoResolve } = await import("./composables/rebaseAutoResolve");
+    const stopped = await rebaseAutoResolve({
+      paused: async () => {
+        await refreshRepoState();
+        // Rebase-only: a merge or a cherry-pick is not driven from here.
+        return isRebasing.value ? repoOperationState.value : null;
+      },
+      open: () => mergeOpenPath(cwd),
+      resolveAll: () => resolveAll({ shouldApply: applyPredicateFor }),
+      files: () => mergeFiles.value,
+      saveAll: saveAllFiles,
+      stage: stageFiles,
+      conflicted: async () => {
+        await repoRefresh();
+        return allConflicts();
+      },
+      scope: () => activeScope.value,
+      advance: () => gitOperationAction(cwd, "rebase", "continue"),
+    });
     await refreshRepoState();
     await repoRefresh();
     preferForcePushIfRebaseCompleted(wasRebasing);
+    if (stopped) repoError.value = stopped;
   } catch (err: any) {
     repoError.value = `auto-resolve: ${err?.message || String(err)}`;
   } finally {
@@ -4199,7 +4199,7 @@ function onKeyDown(e: KeyboardEvent) {
     void repoRedo();
   } else if (mod && e.key === "s") {
     e.preventDefault();
-    if (showingMergeEditor.value) saveAllFiles();
+    if (showingMergeEditor.value) void saveConflicts();
   } else if (mod && e.shiftKey && e.key === "N") {
     // Cmd/Ctrl+Shift+N — quick-create worktree
     if (hasRepo.value) {
@@ -4589,7 +4589,6 @@ const { pendingUpdate, updateModalRef, runUpdateCheck, onInstallUpdate } = useUp
 // ─── Native macOS menu bar ─────────────────────────────────────────────────
 // Builds the File / Edit / Repository / View / Window / Help menus. macOS
 // only — no-op on Linux/Windows where the AppHeader carries the chrome.
-const { clearHistory: clearFolderHistory } = useFolderHistory();
 useAppMenu(
   {
     openFolder: handleOpenFolder,
@@ -5052,7 +5051,7 @@ onUnmounted(() => {
                       @update:diff-mode="onDiffModeChange" @open-file-history="openFileHistory"
                       @open-in-editor="handleOpenInEditor" @stage-patch="stagePatch"
                       @select-dir-file="(path) => repoSelectFile(path, false)"
-                      @open-repo-tab="handleOpenNestedRepo"
+                      @open-repo-tab="handleOpenSubmodule"
                       @add-to-gitignore="addToGitignore"
                       @dismiss-finding="(id) => commitReview.dismiss(id)"
                       :editable="!repoSelectedFileStaged && !isSelectedFileConflicted"
@@ -5347,7 +5346,7 @@ onUnmounted(() => {
     <!-- Submodule panel (uses BaseModal internally → own Teleport + backdrop) -->
     <SubmodulePanel v-if="showSubmodules && repoFolderPath" :cwd="repoFolderPath" :updates="submoduleUpdates"
       @refresh-updates="loadSubmoduleUpdates" @close="showSubmodules = false"
-      @open-tab="(path) => { openTab(path); showSubmodules = false; }" />
+      @open-submodule="(path) => { showSubmodules = false; handleOpenSubmodule(path); }" />
 
     <!-- Push + unpushed tags confirmation modal -->
     <BaseModal v-if="pushTagsConfirm" :title="t('push.tagsConfirm.title')" size="sm" role="alertdialog"
@@ -5680,7 +5679,7 @@ onUnmounted(() => {
     <!-- Generic confirmation modal -->
     <BaseModal v-if="genericConfirm" :title="genericConfirm.title" size="sm" role="alertdialog"
       @close="onGenericConfirmClose">
-      <p class="ptc-desc">{{ genericConfirm.message }}</p>
+      <p class="ptc-desc ptc-desc--lines">{{ genericConfirm.message }}</p>
       <template #footer>
         <button class="bm-btn bm-btn--ghost" @click="onGenericConfirmClose">{{ genericConfirm.cancelLabel }}</button>
         <button class="bm-btn" :class="genericConfirm.danger ? 'bm-btn--danger' : 'bm-btn--primary'"
@@ -6191,10 +6190,15 @@ onUnmounted(() => {
 }
 
 .ptc-desc {
+  overflow-wrap: anywhere;
   margin: 0 0 var(--space-4);
   font-size: var(--font-size-md);
   color: var(--color-text);
   line-height: var(--line-height-snug);
+}
+
+.ptc-desc--lines {
+  white-space: pre-line;
 }
 
 .ptc-desc--warn {

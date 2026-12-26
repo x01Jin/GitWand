@@ -208,6 +208,30 @@ pub(crate) fn safe_repo_path(cwd: &str, rel_path: &str) -> Result<PathBuf, Strin
     Ok(resolved)
 }
 
+/// `safe_repo_path` for a path that git handles by its name: its last component
+/// may be a symlink, whatever it leads to, since git never follows it. Only its
+/// folder has to stay inside `cwd`.
+pub(crate) fn safe_repo_entry(cwd: &str, rel_path: &str) -> Result<(), String> {
+    let rel = Path::new(rel_path);
+    let parent = rel.parent().and_then(|p| p.to_str()).unwrap_or("");
+    match rel.file_name() {
+        Some(_) => safe_repo_path(cwd, if parent.is_empty() { "." } else { parent }).map(|_| ()),
+        // Empty, `..`, or the root.
+        None => Err(format!("not a file of the repository: {}", rel_path)),
+    }
+}
+
+/// Whether `rel_path`, or a folder on the way to it below `cwd`, is a symlink.
+pub(crate) fn crosses_symlink(cwd: &str, rel_path: &str) -> bool {
+    let mut at = PathBuf::from(cwd);
+    Path::new(rel_path).components().any(|c| {
+        at.push(c);
+        at.symlink_metadata()
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+    })
+}
+
 /// `true` when `path` failed to canonicalize because a component on the way is
 /// not a directory (ENOTDIR), as seen without following a final symlink.
 fn is_not_dir(path: &Path, canonicalize_err: &std::io::Error) -> bool {
@@ -445,6 +469,16 @@ pub(crate) fn git_cmd() -> std::process::Command {
     hidden_cmd(&git_binary())
 }
 
+/// `git_cmd` for a command that changes the files, folders or submodules named
+/// by the interface: git would read `*`, `[id]` or `:(top)` in a name as a
+/// pattern and act on the neighbours too. Names still count from the current
+/// folder, and a folder still stands for what it holds (`.` included).
+pub(crate) fn git_literal_cmd() -> std::process::Command {
+    let mut cmd = git_cmd();
+    cmd.arg("--literal-pathspecs");
+    cmd
+}
+
 /// Global options (before the subcommand) for a git call whose patch output
 /// GitWand parses. Names print literally, never C-quoted with octal escapes,
 /// and the headers keep the `a/` `b/` prefixes the parser expects whatever
@@ -611,7 +645,7 @@ pub(crate) fn resolve_default_branch(cwd: &str, configured: Option<&str>) -> Str
     {
         if output.status.success() {
             let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if !name.is_empty() && name != "HEAD" {
+            if !name.is_empty() && name != "HEAD" && !name.starts_with('-') {
                 return name;
             }
         }
@@ -626,12 +660,13 @@ pub(crate) fn resolve_default_branch(cwd: &str, configured: Option<&str>) -> Str
 /// identifiable trunk" (the stacked-branches feature needs that distinction).
 pub(crate) fn resolve_default_branch_strict(cwd: &str, configured: Option<&str>) -> Option<String> {
     let verify = |name: &str| -> bool {
-        git_cmd()
-            .args(["rev-parse", "--verify", name])
-            .current_dir(cwd)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
+        !name.starts_with('-')
+            && git_cmd()
+                .args(["rev-parse", "--verify", name])
+                .current_dir(cwd)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
     };
 
     if let Some(name) = configured {
@@ -673,14 +708,14 @@ pub(crate) fn git_changed_files(
     rev: &str,
 ) -> Result<Vec<String>, String> {
     let out = hidden_cmd(git)
-        .args(["diff", "--name-only", base, rev])
+        .args(["diff", "--name-only", "-z", base, rev])
         .current_dir(cwd)
         .output()
         .map_err(|e| format!("diff --name-only failed: {}", e))?;
 
     Ok(String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter(|l| !l.trim().is_empty())
+        .split('\0')
+        .filter(|l| !l.is_empty())
         .map(|l| l.to_string())
         .collect())
 }

@@ -376,7 +376,11 @@ pub(crate) fn git_status_cli(cwd: String, pathspec: Option<String>) -> Result<Gi
     // refreshes the repo, which reads status again: GitWand feeding its own
     // watcher. Must stay in sync with the dev-server's `/api/git-status`
     // route, which the parity harness compares this against.
+    // `core.quotePath=false`: "café.ts" as libgit2 names it, not
+    // `"caf\303\251.ts"`. No `-z`: it would name the paths from the root.
     let mut args: Vec<String> = vec![
+        "-c".to_string(),
+        "core.quotePath=false".to_string(),
         "--no-optional-locks".to_string(),
         "status".to_string(),
         "--porcelain=v2".to_string(),
@@ -801,7 +805,7 @@ pub(crate) async fn git_diff(cwd: String, path: String, staged: bool) -> Result<
             eprintln!("[git_diff] libgit2 fast path failed ({e}); falling back to CLI");
             // Raw content like libgit2's patch: no textconv, and the user's
             // patch config pinned away.
-            let mut cmd = git_cmd();
+            let mut cmd = git_literal_cmd();
             cmd.args(PATCH_CONFIG).arg("diff");
             if staged {
                 cmd.arg("--cached");
@@ -834,7 +838,7 @@ pub(crate) async fn git_diff(cwd: String, path: String, staged: bool) -> Result<
     let is_untracked = !staged
         && hunks.is_empty()
         && truncated_from_bytes.is_none()
-        && !git_cmd()
+        && !git_literal_cmd()
             .args(["ls-files", "--error-unmatch", "--", &git_path])
             .current_dir(&cwd)
             .output()
@@ -926,7 +930,7 @@ fn repo_relative_path(cwd: &str, root: &Path, path: &str, guarded: &Path) -> Str
 fn git_diff_directory(cwd: &str, path: String) -> Result<GitDiff, String> {
     let dir = safe_repo_path(cwd, &path)?;
 
-    let raw: Vec<String> = git_cmd()
+    let raw: Vec<String> = git_literal_cmd()
         .args(["ls-files", "--others", "--exclude-standard", "--"])
         .arg(&dir)
         .current_dir(cwd)
@@ -978,6 +982,9 @@ pub(crate) async fn git_log(
     pathspec: Option<String>,
     since: Option<String>,
 ) -> Result<Vec<GitLogEntry>, String> {
+    if let Some(branch) = &branch {
+        check_revision(branch)?;
+    }
     let _repo = repo_lock::read(&cwd);
     let limit = count.unwrap_or(100);
     let skip = offset.unwrap_or(0).max(0);
@@ -1114,6 +1121,9 @@ pub(crate) async fn git_rev_count(
     all: Option<bool>,
     pathspec: Option<String>,
 ) -> Result<usize, String> {
+    if let Some(branch) = &branch {
+        check_revision(branch)?;
+    }
     let include_all = all.unwrap_or(false);
 
     let mut args: Vec<String> = vec!["rev-list".to_string(), "--count".to_string()];
@@ -1416,8 +1426,9 @@ pub(crate) fn parse_multi_file_diff(stdout: &str) -> Vec<GitDiff> {
 /// reports its size in `truncated_from_bytes` — the same contract as
 /// `git_diff`'s `DIFF_TRUNCATE_BYTES` cut, so a huge file never crosses IPC.
 pub(crate) fn parse_multi_file_diff_capped(stdout: &str, cap: Option<usize>) -> Vec<GitDiff> {
+    // Lines keep their `\r`: `parse_diff_hunks` reads it. Header lines have none.
     let mut sections: Vec<Vec<&str>> = Vec::new();
-    for line in stdout.lines() {
+    for line in stdout.split_terminator('\n') {
         if line.starts_with("diff --git ") {
             sections.push(vec![line]);
         } else if let Some(section) = sections.last_mut() {
@@ -1474,7 +1485,9 @@ pub(crate) fn parse_multi_file_diff_capped(stdout: &str, cap: Option<usize>) -> 
         let size: usize = section.iter().map(|l| l.len() + 1).sum();
         let (hunks, truncated_from_bytes) = match cap {
             Some(cap) if size > cap => (Vec::new(), Some(size as u64)),
-            _ => (parse_diff_hunks(&section.join("\n")).0, None),
+            // Terminated like git's output: a last blank context line
+            // printed as `""` would be lost without the final `\n`.
+            _ => (parse_diff_hunks(&(section.join("\n") + "\n")).0, None),
         };
         diffs.push(GitDiff {
             path,
@@ -2027,6 +2040,7 @@ pub(crate) async fn preview_merge(
     cwd: String,
     source_branch: String,
 ) -> Result<Vec<FileMergePreview>, String> {
+    check_revision(&source_branch)?;
     let git = git_binary();
 
     // 1. Merge-base

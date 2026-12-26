@@ -76,6 +76,7 @@ fn usable_path(p: &str) -> Result<PathBuf, String> {
             "The worktree path must be absolute, without `..`: {p}"
         ));
     }
+    crate::commands::ops::check_new_folder_name(&path.to_string_lossy())?;
     if path.exists() {
         let empty = path.is_dir()
             && std::fs::read_dir(&path)
@@ -95,9 +96,21 @@ fn now() -> u64 {
         .unwrap_or(0)
 }
 
+/// `create_worktree_in` with nothing confirmed.
+#[cfg(test)]
 pub(crate) fn create_worktree(
     cwd: &Path,
     req: CreateRequest,
+    fetch_timeout: Duration,
+) -> Result<CreatedWorktree, String> {
+    create_worktree_in(cwd, req, &settings::DirConsent::default(), fetch_timeout)
+}
+
+/// `consent`: what the user said of the folder set by the repository.
+pub(crate) fn create_worktree_in(
+    cwd: &Path,
+    req: CreateRequest,
+    consent: &settings::DirConsent,
     fetch_timeout: Duration,
 ) -> Result<CreatedWorktree, String> {
     let main = crate::commands::worktree_trust::main_worktree_root(&cwd.to_string_lossy())?;
@@ -114,6 +127,20 @@ pub(crate) fn create_worktree(
     let default_branch = given_branch.is_none();
     let mut branch = given_branch.unwrap_or_else(|| format!("task/{slug}"));
     valid_branch(&main, &branch)?;
+    // Before anything is fetched: the user may have to be asked.
+    let given_path = match req.path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+        Some(p) => Some(usable_path(p)?),
+        None => None,
+    };
+    let confirmed = consent.confirmed.as_deref();
+    let (dir, given_path) = match given_path {
+        Some(p) if consent.path_from_settings => {
+            let p = settings::checked_dir(&main, &cfg, Some(&p), confirmed)?;
+            (PathBuf::new(), Some(p))
+        }
+        Some(p) => (PathBuf::new(), Some(p)),
+        None => (settings::checked_dir(&main, &cfg, None, confirmed)?, None),
+    };
     let explicit_base = req
         .base
         .as_deref()
@@ -146,17 +173,8 @@ pub(crate) fn create_worktree(
         }
     };
 
-    let default_path = req
-        .path
-        .as_deref()
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .is_none();
-    let dir = settings::worktrees_dir(&main, &cfg);
-    let mut path = match req.path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
-        Some(p) => usable_path(p)?,
-        None => dir.join(&slug),
-    };
+    let default_path = given_path.is_none();
+    let mut path = given_path.unwrap_or_else(|| dir.join(&slug));
     // A default name that is taken gets the smallest free suffix.
     let mut n = 1;
     while (default_path && path.exists()) || (default_branch && branch_exists(&main, &branch)) {
@@ -205,8 +223,9 @@ pub(crate) fn create_worktree(
 
     let rollback = |e: String| -> String {
         let p = path.to_string_lossy().to_string();
-        let _ = git(&main, &["worktree", "remove", "--force", &p]);
-        let _ = git(&main, &["worktree", "prune"]);
+        if git(&main, &["worktree", "remove", "--force", &p]).is_err() {
+            let _ = super::forget::forget(&main, &path);
+        }
         if !checkout {
             let _ = git(&main, &["branch", "-D", &branch]);
         }
@@ -264,7 +283,7 @@ pub(crate) fn create_worktree(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::worktree::test_support::TempRepo;
+    use crate::worktree::test_support::{Away, TempRepo};
 
     const T: Duration = Duration::from_secs(20);
 
@@ -300,6 +319,18 @@ mod tests {
     }
 
     #[test]
+    fn a_creation_undone_forgets_no_other_worktree() {
+        let repo = TempRepo::new();
+        let away = Away::new(&repo.path);
+        // No record can be written.
+        std::fs::write(repo.path.join(".git/gitwand"), "").unwrap();
+        create_worktree(&repo.path, req("undone", Kind::Task), T).unwrap_err();
+        assert!(!repo.git(&["worktree", "list"]).contains("undone"));
+        assert_eq!(repo.git(&["branch", "--list", "task/undone"]), "");
+        away.assert_survives();
+    }
+
+    #[test]
     fn create_suffixes_on_collision() {
         let repo = TempRepo::new();
         create_worktree(&repo.path, req("fix-login", Kind::Manual), T).unwrap();
@@ -332,6 +363,43 @@ mod tests {
         repo.write(".gitwandrc", r#"{"worktree":{"dir":"wt"}}"#);
         let c = create_worktree(&repo.path, req("x", Kind::Manual), T).unwrap();
         assert_eq!(PathBuf::from(&c.path), repo.path.join("wt").join("x"));
+    }
+
+    /// A clone must not choose where its files go without the user's word.
+    #[test]
+    fn a_folder_set_by_the_repository_elsewhere_is_confirmed_first() {
+        let repo = TempRepo::new();
+        repo.write(".gitwandrc", r#"{"worktree":{"dir":"../a/b"}}"#);
+        let folder = repo.sandbox.join("a").join("b");
+        let shown = super::super::hooks::display_path(&folder);
+        let refusal = format!("worktree-dir-unconfirmed: {shown}");
+        let err = create_worktree(&repo.path, req("x", Kind::Manual), T).unwrap_err();
+        assert_eq!(err, refusal);
+        assert!(!repo.sandbox.join("a").exists());
+        assert_eq!(repo.git(&["branch", "--list", "task/x"]), "");
+
+        let yes = |path_from_settings| settings::DirConsent {
+            confirmed: Some(shown.clone()),
+            path_from_settings,
+        };
+        let c = create_worktree_in(&repo.path, req("x", Kind::Manual), &yes(false), T).unwrap();
+        assert_eq!(PathBuf::from(&c.path), folder.join("x"));
+
+        // The manager's form fills the path in from the setting.
+        let filled = |name: &str| {
+            let mut r = req(name, Kind::Manual);
+            r.path = Some(folder.join("feature").join(name).to_string_lossy().into());
+            r
+        };
+        let unsaid = settings::DirConsent {
+            confirmed: None,
+            path_from_settings: true,
+        };
+        let err = create_worktree_in(&repo.path, filled("y"), &unsaid, T).unwrap_err();
+        assert_eq!(err, refusal);
+        create_worktree_in(&repo.path, filled("y"), &yes(true), T).unwrap();
+        // A path the user typed needs no question.
+        create_worktree(&repo.path, filled("z"), T).unwrap();
     }
 
     #[test]
