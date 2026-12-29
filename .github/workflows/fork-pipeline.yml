@@ -6,15 +6,25 @@ on:
   workflow_dispatch:
     inputs:
       force_release:
-        description: Build and publish even if custom did not change
+        description: Build and publish even if custom has no new desktop changes
+        type: boolean
+        default: false
+      dry_run:
+        description: Verify sync, metadata, and tests without pushing or publishing a release
         type: boolean
         default: false
   push:
     branches: [custom]
+    paths:
+      - "apps/desktop/**"
+      - "packages/core/**"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - "pnpm-workspace.yaml"
+      - "!apps/desktop/**/*.md"
+      - "!packages/core/**/*.md"
 
-permissions:
-  contents: write
-  issues: write
+permissions: {}
 
 concurrency:
   group: fork-pipeline
@@ -24,8 +34,12 @@ jobs:
   sync:
     if: github.event_name != 'push'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
     outputs:
       custom_changed: ${{ steps.custom.outputs.changed }}
+      release_needed: ${{ steps.classify.outputs.release_needed }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -42,51 +56,141 @@ jobs:
         id: main
         env:
           HAS_SYNC_TOKEN: ${{ secrets.FORK_SYNC_TOKEN != '' }}
+          DRY_RUN: ${{ inputs.dry_run == true }}
         run: |
           set -euo pipefail
-          git remote add upstream https://github.com/devlint/GitWand.git || true
+          if git remote get-url upstream >/dev/null 2>&1; then
+            git remote set-url upstream https://github.com/devlint/GitWand.git
+          else
+            git remote add upstream https://github.com/devlint/GitWand.git
+          fi
           git fetch upstream main
           before=$(git rev-parse HEAD)
-          git merge --no-edit upstream/main
+          if ! git merge --no-edit upstream/main; then
+            conflicts=$(git diff --name-only --diff-filter=U || true)
+            {
+              echo "### Upstream sync conflict (\`upstream/main\` -> \`main\`)"
+              echo "Conflicted files:"
+              echo '```'
+              echo "${conflicts:-<none reported>}"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
           after=$(git rev-parse HEAD)
+          echo "before=$before" >> "$GITHUB_OUTPUT"
+          echo "after=$after" >> "$GITHUB_OUTPUT"
           if [ "$before" != "$after" ]; then
-            if ! git push origin main; then
-              if [ "$HAS_SYNC_TOKEN" != "true" ] && [ -n "$(git diff --name-only "$before..$after" -- .github/workflows/)" ]; then
-                {
-                  echo "### Upstream sync blocked by workflow change"
-                  echo "Upstream modified files under \`.github/workflows/\`. The default \`GITHUB_TOKEN\` cannot push workflow edits."
-                  echo "Either push the merge locally or configure a \`FORK_SYNC_TOKEN\` secret with \`workflow\` permission."
-                } >> "$GITHUB_STEP_SUMMARY"
+            if [ "$DRY_RUN" = "true" ]; then
+              echo "changed=true" >> "$GITHUB_OUTPUT"
+              echo "Dry run: skipping push to origin/main ($before -> $after)."
+            else
+              if ! git push origin main; then
+                if [ "$HAS_SYNC_TOKEN" != "true" ] && [ -n "$(git diff --name-only "$before..$after" -- .github/workflows/)" ]; then
+                  {
+                    echo "### Upstream sync blocked by workflow change"
+                    echo "Upstream modified files under \`.github/workflows/\`. The default \`GITHUB_TOKEN\` cannot push workflow edits."
+                    echo "Either push the merge locally or configure a \`FORK_SYNC_TOKEN\` secret with \`workflow\` permission."
+                  } >> "$GITHUB_STEP_SUMMARY"
+                fi
+                exit 1
               fi
-              exit 1
+              echo "changed=true" >> "$GITHUB_OUTPUT"
             fi
-            echo "changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "changed=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Merge main into custom
         id: custom
+        env:
+          DRY_RUN: ${{ inputs.dry_run == true }}
         run: |
           set -euo pipefail
           git fetch origin custom main
           before=$(git rev-parse origin/custom)
           git checkout -B custom origin/custom
-          if ! git merge-base --is-ancestor origin/main HEAD; then
-            git merge --no-ff -m "Merge branch 'main' into custom [skip ci]" origin/main
+          # Merge local `main` (which includes any dry-run merge from the previous step).
+          if ! git merge-base --is-ancestor main HEAD; then
+            # `[skip ci]` prevents a duplicate `on: push` workflow run when
+            # pushing with a PAT (`FORK_SYNC_TOKEN`).
+            if ! git merge --no-ff -m "Merge branch 'main' into custom [skip ci]" main; then
+              conflicts=$(git diff --name-only --diff-filter=U || true)
+              {
+                echo "### Fork sync conflict (\`main\` -> \`custom\`)"
+                echo "Conflicted files:"
+                echo '```'
+                echo "${conflicts:-<none reported>}"
+                echo '```'
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
           fi
           after=$(git rev-parse HEAD)
+          echo "before=$before" >> "$GITHUB_OUTPUT"
+          echo "after=$after" >> "$GITHUB_OUTPUT"
           if [ "$before" != "$after" ]; then
-            git push origin custom
+            if [ "$DRY_RUN" = "true" ]; then
+              echo "Dry run: skipping push to origin/custom ($before -> $after)."
+            else
+              git push origin custom
+            fi
             echo "changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "changed=false" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Classify synced changes for release
+        id: classify
+        env:
+          CUSTOM_CHANGED: ${{ steps.custom.outputs.changed }}
+          CUSTOM_BEFORE: ${{ steps.custom.outputs.before }}
+          CUSTOM_AFTER: ${{ steps.custom.outputs.after }}
+        run: |
+          set -euo pipefail
+          if [ "$CUSTOM_CHANGED" != "true" ]; then
+            echo "release_needed=false" >> "$GITHUB_OUTPUT"
+            echo "relevant_count=0" >> "$GITHUB_OUTPUT"
+            echo "skipped_count=0" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          node scripts/fork-pipeline.mjs classify-changes --base "$CUSTOM_BEFORE" --head "$CUSTOM_AFTER"
+
+      - name: Write sync summary
+        env:
+          DRY_RUN: ${{ inputs.dry_run == true }}
+          MAIN_CHANGED: ${{ steps.main.outputs.changed }}
+          MAIN_BEFORE: ${{ steps.main.outputs.before }}
+          MAIN_AFTER: ${{ steps.main.outputs.after }}
+          CUSTOM_CHANGED: ${{ steps.custom.outputs.changed }}
+          CUSTOM_BEFORE: ${{ steps.custom.outputs.before }}
+          CUSTOM_AFTER: ${{ steps.custom.outputs.after }}
+          RELEASE_NEEDED: ${{ steps.classify.outputs.release_needed }}
+          RELEVANT_COUNT: ${{ steps.classify.outputs.relevant_count }}
+          SKIPPED_COUNT: ${{ steps.classify.outputs.skipped_count }}
+        run: |
+          {
+            echo "### Fork sync summary"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Dry run | \`$DRY_RUN\` |"
+            echo "| \`main\` changed | \`$MAIN_CHANGED\` (\`${MAIN_BEFORE:0:8}\` -> \`${MAIN_AFTER:0:8}\`) |"
+            echo "| \`custom\` changed | \`$CUSTOM_CHANGED\` (\`${CUSTOM_BEFORE:0:8}\` -> \`${CUSTOM_AFTER:0:8}\`) |"
+            echo "| Desktop release needed | \`$RELEASE_NEEDED\` (relevant: $RELEVANT_COUNT, skipped: $SKIPPED_COUNT) |"
+            if [ "$CUSTOM_CHANGED" = "true" ] && [ "$RELEASE_NEEDED" != "true" ]; then
+              echo ""
+              echo "Synced upstream changes did not touch desktop/core code or lockfiles. Skipping Windows build (use \`workflow_dispatch\` with \`force_release=true\` to override)."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
   report-sync-failure:
     needs: sync
-    if: failure() && github.event_name != 'push'
+    if: failure() && github.event_name != 'push' && inputs.dry_run != true
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
     steps:
       - name: Open an issue when upstream sync fails
         env:
@@ -113,11 +217,14 @@ jobs:
   release:
     needs: [sync]
     if: |
-      always() &&
+      always() && !cancelled() &&
       (github.event_name == 'push' ||
        (needs.sync.result == 'success' &&
-        (needs.sync.outputs.custom_changed == 'true' || inputs.force_release == true)))
+        (needs.sync.outputs.release_needed == 'true' ||
+         inputs.force_release == true ||
+         inputs.dry_run == true)))
     runs-on: windows-latest
+    timeout-minutes: 45
     permissions:
       contents: write
     steps:
@@ -126,7 +233,7 @@ jobs:
           ref: custom
           fetch-depth: 0
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v5
 
       - uses: actions/setup-node@v5
         with:
@@ -134,61 +241,46 @@ jobs:
           cache: pnpm
 
       - name: Install Rust stable
+        if: inputs.dry_run != true
         uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
+        if: inputs.dry_run != true
         with:
           workspaces: apps/desktop/src-tauri
           cache-on-failure: true
           shared-key: fork-windows
 
-      - name: Compute fork version
-        id: version
-        shell: pwsh
-        run: |
-          $conf = Get-Content apps/desktop/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json
-          $base = [version]$conf.version
-          $version = "{0}.{1}.{2}-fork.${{ github.run_number }}.${{ github.run_attempt }}" -f $base.Major, $base.Minor, ($base.Build + 1)
-          $upstream = "{0}.{1}.{2}" -f $base.Major, $base.Minor, $base.Build
-          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          "upstream=$upstream" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+      - name: Compute fork version and release metadata
+        id: meta
+        run: node scripts/fork-pipeline.mjs compute-release --branch custom
 
-      - name: Patch build metadata
-        shell: pwsh
+      - name: Patch and verify build metadata
         env:
-          FORK_VERSION: ${{ steps.version.outputs.version }}
+          FORK_VERSION: ${{ steps.meta.outputs.version }}
           FORK_UPDATER_PUBKEY: ${{ vars.FORK_UPDATER_PUBKEY }}
-        run: |
-          if ([string]::IsNullOrWhiteSpace($env:FORK_UPDATER_PUBKEY)) { throw "FORK_UPDATER_PUBKEY variable is missing" }
-
-          $pkgPath = "apps/desktop/package.json"
-          $pkg = Get-Content $pkgPath -Raw | ConvertFrom-Json
-          $pkg.version = $env:FORK_VERSION
-          $pkg | ConvertTo-Json -Depth 100 | Set-Content $pkgPath -Encoding utf8
-
-          $confPath = "apps/desktop/src-tauri/tauri.conf.json"
-          $conf = Get-Content $confPath -Raw | ConvertFrom-Json
-          $conf.version = $env:FORK_VERSION
-          $conf.plugins.updater.pubkey = $env:FORK_UPDATER_PUBKEY.Trim()
-          $conf.plugins.updater.endpoints = @("https://github.com/${{ github.repository }}/releases/latest/download/latest.json")
-          $conf | ConvertTo-Json -Depth 100 | Set-Content $confPath -Encoding utf8
-
-          $cargoPath = "apps/desktop/src-tauri/Cargo.toml"
-          $lines = Get-Content $cargoPath
-          for ($i = 0; $i -lt $lines.Count; $i++) {
-            if ($lines[$i] -match '^version\s*=\s*"') {
-              $lines[$i] = "version = `"$($env:FORK_VERSION)`""
-              break
-            }
-          }
-          Set-Content $cargoPath $lines -Encoding utf8
+        run: node scripts/fork-pipeline.mjs patch-metadata
 
       - run: pnpm install --frozen-lockfile
 
       - name: Build core
         run: pnpm --filter @gitwand/core run build
 
+      - name: Verify fork pipeline helper tests
+        run: node --test scripts/fork-pipeline.test.mjs
+
+      - name: Verify core tests
+        run: pnpm --filter @gitwand/core run test
+
+      - name: Verify desktop fork regression and app-map tests
+        run: pnpm --filter @gitwand/desktop exec vitest run src/composables/__tests__/useRepoTabs.test.ts src/composables/__tests__/useFolderHistory.test.ts src/__tests__/appMap.test.ts
+
+      - name: Dry-run frontend build check
+        if: inputs.dry_run == true
+        run: pnpm --filter @gitwand/desktop run build
+
       - name: Build and publish fork release
+        if: inputs.dry_run != true
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -196,14 +288,34 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           projectPath: apps/desktop
-          tagName: fork-v${{ steps.version.outputs.version }}
-          releaseName: GitWand fork ${{ steps.version.outputs.version }}
-          releaseBody: |
-            Fork build from `${{ github.repository }}` `custom` at `${{ github.sha }}`.
-
-            Upstream base: `${{ steps.version.outputs.upstream }}`.
+          tagName: ${{ steps.meta.outputs.tag_name }}
+          releaseName: ${{ steps.meta.outputs.release_name }}
+          releaseBody: ${{ steps.meta.outputs.release_body }}
+          releaseCommitish: ${{ steps.meta.outputs.commit_sha }}
           releaseDraft: false
           prerelease: false
           args: --features telemetry --bundles nsis
           updaterJsonPreferNsis: true
-          updaterJsonKeepUniversal: true
+          retryAttempts: 1
+
+      - name: Write release summary
+        shell: pwsh
+        env:
+          DRY_RUN: ${{ inputs.dry_run == true }}
+          FORK_VERSION: ${{ steps.meta.outputs.version }}
+          TAG_NAME: ${{ steps.meta.outputs.tag_name }}
+          UPSTREAM_BASE: ${{ steps.meta.outputs.upstream }}
+          COMMIT_SHA: ${{ steps.meta.outputs.commit_sha }}
+        run: |
+          $mode = if ($env:DRY_RUN -eq 'true') { 'dry-run (no release published)' } else { 'published' }
+          @(
+            "### Fork release summary"
+            ""
+            "| Field | Value |"
+            "| --- | --- |"
+            "| Mode | $mode |"
+            "| Version | ``$($env:FORK_VERSION)`` |"
+            "| Tag | ``$($env:TAG_NAME)`` |"
+            "| Upstream base | ``$($env:UPSTREAM_BASE)`` |"
+            "| Custom commit | ``$($env:COMMIT_SHA)`` |"
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8NoBOM -Append
